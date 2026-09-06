@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>dl-go Downloader</title>
+    <link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+    <div class="container">
+        <h1>dl-go Downloader</h1>
+
+        <!-- Input Panel -->
+        <div class="panel">
+            <div class="controls">
+                <div class="url-form-field">
+                    <label class="field-label">
+                        Bulk URL Input (paste URLs, one per line)
+                    </label>
+                    <textarea id="urlInput" placeholder="https://example.com/file1.zip&#10;https://example.com/file2.zip"></textarea>
+                </div>
+                <button id="addBtn" data-action="add">Add to Queue</button>
+            </div>
+        </div>
+
+        <!-- Controls Panel -->
+        <div class="panel">
+            <div class="controls">
+                <div class="speed-control">
+                    <label>Speed Limit:</label>
+                    <div id="speedPresets" class="speed-presets"></div>
+                </div>
+                <button data-action="pause">Pause Current</button>
+                <button data-action="resume">Resume Current</button>
+                <button data-action="clear-failed">Clear Failed</button>
+            </div>
+        </div>
+
+        <!-- Queue Panel -->
+        <div class="panel">
+            <div id="queueContainer" class="queue-cards"></div>
+        </div>
+
+        <!-- Status Bar -->
+        <div class="status-bar">
+            <span id="queueStats">0 queued, 0 downloading, 0 failed</span>
+            <span id="currentSpeed">Speed: -</span>
+        </div>
+    </div>
+
+    <script src="/web/app.js"></script>
+</body>
+</html>
