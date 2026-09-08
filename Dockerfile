@@ -13,7 +13,7 @@ FROM alpine:3.20
 RUN apk add --no-cache su-exec
 COPY --from=builder /dl-go /app/dl-go
 COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/docker-entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
 WORKDIR /app
 ENV DL_DATA_DIR=/data
 EXPOSE 8080
