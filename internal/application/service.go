@@ -47,6 +47,15 @@ func NewDownloadService(repo domain.TaskRepository, engine domain.DownloadEngine
 // Run starts the consume loop and blocks until ctx is cancelled. Callers run it
 // in a goroutine.
 func (s *DownloadService) Run(ctx context.Context) {
+	// Restore tasks active at startup (pending, downloading, paused) so a restart
+	// resumes them from their partial files via HTTP Range instead of leaving them
+	// paused until a user clicks Resume. Completed and failed tasks are terminal
+	// and left untouched.
+	for _, t := range s.repo.GetStatus() {
+		if !t.IsTerminal() {
+			s.push(t)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():

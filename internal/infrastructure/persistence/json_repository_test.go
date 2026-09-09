@@ -17,6 +17,8 @@ func task(id, url string) *domain.DownloadTask {
 }
 
 // TestSaveLoad_RoundTrip verifies Save persists and a fresh repository loads the tasks.
+// Live in-memory progress is preserved; persisted state drops derived fields and
+// completed tasks.
 func TestSaveLoad_RoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	repo := NewJSONRepository(dir)
@@ -24,20 +26,81 @@ func TestSaveLoad_RoundTrip(t *testing.T) {
 	require.NoError(t, repo.Add(task("b", "https://example.com/b")))
 	repo.SetProgress("a", 100, 1000)
 	repo.SetStatus("b", domain.StatusCompleted, "")
+
+	// live in-memory tracking is preserved
+	assert.Equal(t, int64(100), repo.GetTask("a").Size)
+	assert.Equal(t, int64(1000), repo.GetTask("a").TotalSize)
+
 	require.NoError(t, repo.Save())
 
 	loaded := NewJSONRepository(dir)
 	require.NoError(t, loaded.Load())
 
 	status := loaded.GetStatus()
-	require.Len(t, status, 2)
+	require.Len(t, status, 1) // completed task "b" is not persisted
 	byID := map[string]*domain.DownloadTask{}
 	for _, ts := range status {
 		byID[ts.ID] = ts
 	}
-	assert.Equal(t, int64(100), byID["a"].Size)
-	assert.Equal(t, int64(1000), byID["a"].TotalSize)
-	assert.Equal(t, domain.StatusCompleted, byID["b"].Status)
+	a := byID["a"]
+	assert.Equal(t, domain.StatusPending, a.Status)
+	assert.Equal(t, "https://example.com/a", a.URL)
+	assert.Equal(t, int64(0), a.Size)      // not persisted
+	assert.Equal(t, int64(0), a.TotalSize) // not persisted
+}
+
+// TestSave_ExcludesDroppedFieldsAndCompleted verifies the on-disk state.json omits
+// derived/progress fields and completed tasks.
+func TestSave_ExcludesDroppedFieldsAndCompleted(t *testing.T) {
+	dir := t.TempDir()
+	repo := NewJSONRepository(dir)
+	require.NoError(t, repo.Add(task("a", "https://example.com/a")))
+	repo.SetProgress("a", 100, 1000)
+	require.NoError(t, repo.Add(task("b", "https://example.com/b")))
+	repo.SetStatus("b", domain.StatusCompleted, "")
+	require.NoError(t, repo.Save())
+
+	data, err := os.ReadFile(filepath.Join(dir, "state", "state.json"))
+	require.NoError(t, err)
+	text := string(data)
+
+	for _, forbidden := range []string{
+		`"size"`, `"retries"`, `"duration_ms"`,
+		`"speed_mbps"`, `"total_size"`, `"speed_limit_mbps"`,
+	} {
+		assert.NotContains(t, text, forbidden, "state.json must not carry %s", forbidden)
+	}
+	assert.Contains(t, text, `"pending"`)
+	assert.Contains(t, text, "https://example.com/a")
+	assert.NotContains(t, text, "https://example.com/b") // completed task omitted
+}
+
+// TestLoad_LegacyFile_IgnoresUnknownFieldsAndSkipsCompleted verifies a legacy
+// state.json carrying dropped fields, speed_limit_mbps, and a completed task
+// loads cleanly (Go's decoder ignores unknown fields) and skips the completed one.
+func TestLoad_LegacyFile_IgnoresUnknownFieldsAndSkipsCompleted(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "state"), 0o755))
+	legacy := `{
+  "queue": [
+    {"id":"a","url":"https://example.com/a","status":"downloading","retries":2,"size":500,"total_size":1000,"duration_ms":123,"speed_mbps":4.2,"error":"","filename":"partial-a","speed_limit_mbps":10.0},
+    {"id":"b","url":"https://example.com/b","status":"completed"}
+  ],
+  "speed_limit_mbps": 10.0
+}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "state", "state.json"), []byte(legacy), 0o644))
+
+	repo := NewJSONRepository(dir)
+	require.NoError(t, repo.Load())
+
+	status := repo.GetStatus()
+	require.Len(t, status, 1) // completed task skipped
+	a := status[0]
+	assert.Equal(t, domain.StatusDownloading, a.Status)
+	assert.Equal(t, "https://example.com/a", a.URL)
+	assert.Equal(t, "partial-a", a.Filename)
+	assert.Equal(t, int64(0), a.Size) // dropped fields not restored
+	assert.Equal(t, int64(0), a.TotalSize)
 }
 
 // TestLoad_MissingFile_NoOp verifies Load on an empty dir adds no tasks and errors.

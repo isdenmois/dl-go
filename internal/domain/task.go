@@ -12,20 +12,20 @@ import "fmt"
 type Status string
 
 const (
-	StatusPending    Status = "pending"
+	StatusPending     Status = "pending"
 	StatusDownloading Status = "downloading"
-	StatusCompleted  Status = "completed"
-	StatusFailed     Status = "failed"
-	StatusPaused     Status = "paused"
+	StatusCompleted   Status = "completed"
+	StatusFailed      Status = "failed"
+	StatusPaused      Status = "paused"
 )
 
 // Sentinel errors. Kept as package-level sentinels so the presentation layer
 // can map them to specific HTTP status codes and the application layer can
 // compare with errors.Is.
 var (
-	ErrEmptyURL    = fmt.Errorf("empty URL")
-	ErrDuplicate   = fmt.Errorf("duplicate URL in queue")
-	ErrNotFound    = fmt.Errorf("task not found")
+	ErrEmptyURL     = fmt.Errorf("empty URL")
+	ErrDuplicate    = fmt.Errorf("duplicate URL in queue")
+	ErrNotFound     = fmt.Errorf("task not found")
 	ErrInvalidState = fmt.Errorf("invalid state transition")
 )
 
@@ -33,16 +33,16 @@ var (
 // struct serializes directly to REST responses and to state.json (no DTO
 // layer). duration_ms and speed_mbps use friendly units (milliseconds, MB/s).
 type DownloadTask struct {
-	ID        string `json:"id"`
-	URL       string `json:"url"`
-	Status    Status `json:"status"`
-	Retries   int    `json:"retries"`
-	Size      int64  `json:"size"`
-	Duration  int64  `json:"duration_ms"`
+	ID        string  `json:"id"`
+	URL       string  `json:"url"`
+	Status    Status  `json:"status"`
+	Retries   int     `json:"retries"`
+	Size      int64   `json:"size"`
+	Duration  int64   `json:"duration_ms"`
 	Speed     float64 `json:"speed_mbps"`
-	Error     string `json:"error,omitempty"`
-	Filename  string `json:"filename,omitempty"`
-	TotalSize int64  `json:"total_size"`
+	Error     string  `json:"error,omitempty"`
+	Filename  string  `json:"filename,omitempty"`
+	TotalSize int64   `json:"total_size"`
 }
 
 // NewTask builds a pending task from a URL, validating that the URL is

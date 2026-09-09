@@ -133,8 +133,8 @@ func (r *fakeRepo) Cancel(id string) error {
 	return nil
 }
 
-func (r *fakeRepo) Save() error   { return nil }
-func (r *fakeRepo) Load() error   { return nil }
+func (r *fakeRepo) Save() error { return nil }
+func (r *fakeRepo) Load() error { return nil }
 
 // fakeEngine is a domain.DownloadEngine whose behavior is driven by fn.
 type fakeEngine struct {
@@ -242,6 +242,44 @@ func TestRun_Completes(t *testing.T) {
 		_, status := findStatus(svc, "https://example.com/a")
 		return status == domain.StatusCompleted
 	}, 2*time.Second, 5*time.Millisecond)
+}
+
+// TestRun_ResumeRestoredTasks verifies that Run re-queues the non-terminal tasks
+// present at startup (pending, paused) so they resume on their own, while terminal
+// tasks (failed, completed) are left untouched.
+func TestRun_ResumeRestoredTasks(t *testing.T) {
+	repo := newFakeRepo()
+	for _, tc := range []struct {
+		id     string
+		url    string
+		status domain.Status
+	}{
+		{"p1", "https://example.com/pending", domain.StatusPending},
+		{"pa1", "https://example.com/paused", domain.StatusPaused},
+		{"f1", "https://example.com/failed", domain.StatusFailed},
+		{"c1", "https://example.com/completed", domain.StatusCompleted},
+	} {
+		require.NoError(t, repo.Add(&domain.DownloadTask{ID: tc.id, URL: tc.url, Status: tc.status}))
+	}
+
+	svc := NewDownloadService(repo, &fakeEngine{}, 2, time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go svc.Run(ctx)
+
+	require.Eventually(t, func() bool {
+		_, status := findStatus(svc, "https://example.com/pending")
+		return status == domain.StatusCompleted
+	}, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool {
+		_, status := findStatus(svc, "https://example.com/paused")
+		return status == domain.StatusCompleted
+	}, 2*time.Second, 5*time.Millisecond)
+
+	_, failedStatus := findStatus(svc, "https://example.com/failed")
+	assert.Equal(t, domain.StatusFailed, failedStatus)
+	_, completedStatus := findStatus(svc, "https://example.com/completed")
+	assert.Equal(t, domain.StatusCompleted, completedStatus)
 }
 
 // TestRun_RetryThenSuccess verifies recovery after a transient failure.

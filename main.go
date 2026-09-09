@@ -14,10 +14,10 @@ import (
 	"syscall"
 	"time"
 
-	"dl-go/internal/config"
-	"dl-go/internal/infrastructure/persistence"
-	"dl-go/internal/infrastructure/download"
 	"dl-go/internal/application"
+	"dl-go/internal/config"
+	"dl-go/internal/infrastructure/download"
+	"dl-go/internal/infrastructure/persistence"
 	"dl-go/internal/presentation"
 )
 

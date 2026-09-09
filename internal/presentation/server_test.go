@@ -13,9 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"dl-go/internal/application"
 	"dl-go/internal/config"
 	"dl-go/internal/domain"
-	"dl-go/internal/application"
 )
 
 // fakeRepo is an in-memory domain.TaskRepository for hermetic handler tests.

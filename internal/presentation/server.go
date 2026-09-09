@@ -15,9 +15,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"dl-go/internal/application"
 	"dl-go/internal/config"
 	"dl-go/internal/domain"
-	"dl-go/internal/application"
 )
 
 //go:embed web/*

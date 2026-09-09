@@ -11,21 +11,43 @@ import (
 	"dl-go/internal/domain"
 )
 
-// stateFile is the on-disk shape of <dataDir>/state/state.json.
+// stateFile is the on-disk shape of <dataDir>/state/state.json. Only the fields
+// a task needs to survive a restart are persisted; live progress and derived
+// metrics are dropped so state.json stays small.
 type stateFile struct {
-	Queue          []*domain.DownloadTask `json:"queue"`
-	SpeedLimitMBPS float64                `json:"speed_limit_mbps"`
+	Queue []*persistedTask `json:"queue"`
+}
+
+// persistedTask is the on-disk shape of a single task. It carries only what
+// must survive a restart and omits live progress (size/total_size), derived
+// metrics (retries, duration_ms, speed_mbps), and the live speed limit.
+type persistedTask struct {
+	ID       string        `json:"id"`
+	URL      string        `json:"url"`
+	Status   domain.Status `json:"status"`
+	Error    string        `json:"error,omitempty"`
+	Filename string        `json:"filename,omitempty"`
+}
+
+// toPersisted projects a live task onto its on-disk shape.
+func toPersisted(t *domain.DownloadTask) *persistedTask {
+	return &persistedTask{
+		ID:       t.ID,
+		URL:      t.URL,
+		Status:   t.Status,
+		Error:    t.Error,
+		Filename: t.Filename,
+	}
 }
 
 // JSONRepository persists the task list to a JSON file. It owns the data
 // directory so it can delete partial download files on Cancel. Insertion order
 // is preserved via order alongside the map for deterministic GetStatus output.
 type JSONRepository struct {
-	mu         sync.RWMutex
-	dataDir    string
-	tasks      map[string]*domain.DownloadTask
-	order      []string
-	speedLimit float64
+	mu      sync.RWMutex
+	dataDir string
+	tasks   map[string]*domain.DownloadTask
+	order   []string
 }
 
 // Ensure JSONRepository satisfies the port at compile time.
@@ -38,15 +60,6 @@ func NewJSONRepository(dataDir string) *JSONRepository {
 		dataDir: dataDir,
 		tasks:   make(map[string]*domain.DownloadTask),
 	}
-}
-
-// SetSpeedLimit records the current speed limit so it is persisted on the next
-// Save. It is not part of the domain port (the service tracks the live limit
-// separately); it is wired in the composition root from config.
-func (r *JSONRepository) SetSpeedLimit(mbps float64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.speedLimit = mbps
 }
 
 // Add inserts a new task, rejecting an active duplicate URL with ErrDuplicate.
@@ -174,18 +187,20 @@ func (r *JSONRepository) Cancel(id string) error {
 	return nil
 }
 
-// Save persists the task list and current speed limit to
-// <dataDir>/state/state.json.
+// Save persists the task list to <dataDir>/state/state.json. Completed tasks
+// are omitted; live progress and derived metrics are dropped via persistedTask.
 func (r *JSONRepository) Save() error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	sf := stateFile{
-		Queue:          make([]*domain.DownloadTask, 0, len(r.order)),
-		SpeedLimitMBPS: r.speedLimit,
+		Queue: make([]*persistedTask, 0, len(r.order)),
 	}
 	for _, id := range r.order {
 		if t, ok := r.tasks[id]; ok {
-			sf.Queue = append(sf.Queue, copyTask(t))
+			if t.Status == domain.StatusCompleted {
+				continue
+			}
+			sf.Queue = append(sf.Queue, toPersisted(t))
 		}
 	}
 	data, err := json.MarshalIndent(sf, "", "  ")
@@ -199,7 +214,7 @@ func (r *JSONRepository) Save() error {
 }
 
 // Load restores the task list from <dataDir>/state/state.json. A missing file
-// is a no-op (returns nil).
+// is a no-op (returns nil). Unknown fields in older files are ignored.
 func (r *JSONRepository) Load() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -216,14 +231,22 @@ func (r *JSONRepository) Load() error {
 	}
 	r.tasks = make(map[string]*domain.DownloadTask)
 	r.order = r.order[:0]
-	for _, t := range sf.Queue {
-		if t == nil {
+	for _, pt := range sf.Queue {
+		if pt == nil {
 			continue
 		}
-		r.tasks[t.ID] = t
-		r.order = append(r.order, t.ID)
+		if pt.Status == domain.StatusCompleted {
+			continue // completed tasks are never persisted; drop any legacy ones
+		}
+		r.tasks[pt.ID] = &domain.DownloadTask{
+			ID:       pt.ID,
+			URL:      pt.URL,
+			Status:   pt.Status,
+			Error:    pt.Error,
+			Filename: pt.Filename,
+		}
+		r.order = append(r.order, pt.ID)
 	}
-	r.speedLimit = sf.SpeedLimitMBPS
 	return nil
 }
 
