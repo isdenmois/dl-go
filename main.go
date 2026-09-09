@@ -1,3 +1,6 @@
+// Command dl-go is a self-hosted HTTP download manager with a web UI. This file
+// is the composition root: it wires the hexagonal layers together (config →
+// persistence + download → application → presentation) and owns process lifecycle.
 package main
 
 import (
@@ -12,21 +15,19 @@ import (
 	"time"
 
 	"dl-go/internal/config"
-	"dl-go/internal/downloader"
-	"dl-go/internal/queue"
-	"dl-go/internal/server"
+	"dl-go/internal/infrastructure/persistence"
+	"dl-go/internal/infrastructure/download"
+	"dl-go/internal/application"
+	"dl-go/internal/presentation"
 )
 
 func main() {
-	// Parse flags
-	var portFlag string
-	var dataDirFlag string
-
-	flag.StringVar(&portFlag, "port", "", "Server port (overrides DL_PORT env)")
+	var portFlag, dataDirFlag string
+	flag.StringVar(&portFlag, "port", "", "Server port (overrides PORT env)")
 	flag.StringVar(&dataDirFlag, "data-dir", "", "Data directory (overrides DL_DATA_DIR env)")
 	flag.Parse()
 
-	// Determine data dir: flag > env > default
+	// Resolve data dir: flag > env > default.
 	dataDir := config.Default().DataDir
 	if dataDirFlag != "" {
 		dataDir = dataDirFlag
@@ -35,14 +36,12 @@ func main() {
 		dataDir = env
 	}
 
-	// Load config (ENV overrides JSON)
+	// Load config (JSON defaults, ENV overrides), then apply CLI flags.
 	cfg, err := config.Load(dataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
 		os.Exit(1)
 	}
-
-	// Override with flags if set
 	if dataDirFlag != "" {
 		cfg.DataDir = dataDirFlag
 	}
@@ -50,44 +49,38 @@ func main() {
 		cfg.Port = portFlag
 	}
 
-	// Create download dir if missing
-	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to create data dir: %v\n", err)
 		os.Exit(1)
 	}
 
-	// Create queue
-	q := queue.New(cfg.DataDir, cfg.SpeedLimitMBPS, cfg.MaxRetries, cfg.RetryBaseDelayMS)
+	// Wire the stack inward: persistence + download (infra) → application → presentation.
+	repo := persistence.NewJSONRepository(cfg.DataDir)
+	engine := download.NewHTTPEngine(cfg.DataDir, repo)
+	svc := application.NewDownloadService(repo, engine, cfg.MaxRetries, time.Duration(cfg.RetryBaseDelayMS)*time.Millisecond)
+	srv := presentation.NewServer(svc, cfg)
 
-	// Load existing state
-	if err := q.Load(); err != nil {
+	// Restore persisted tasks (warn, do not fail on error).
+	if err := repo.Load(); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to load state: %v\n", err)
 	}
+	engine.SetRateLimit(int64(cfg.SpeedLimitMBPS * 1024 * 1024))
 
-	// Create downloader
-	d := downloader.New(q, cfg.DataDir, cfg.SpeedLimitMBPS, cfg.MaxRetries, cfg.RetryBaseDelayMS)
-
-	// Create server
-	s := server.New(q, cfg, d)
-
-	// Setup context with signal handling
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Handle graceful shutdown
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
 	go func() {
 		<-sigChan
 		fmt.Println("\nShutting down...")
 		cancel()
 	}()
 
-	// Start downloader in background
-	go d.Run(ctx)
+	// Start the download loop in the background.
+	go svc.Run(ctx)
 
-	// Start periodic state saving
+	// Periodic state save.
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -96,53 +89,42 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := q.Save(); err != nil {
+				if err := repo.Save(); err != nil {
 					fmt.Fprintf(os.Stderr, "Failed to save state: %v\n", err)
 				}
 			}
 		}
 	}()
 
-	// Start server
 	addr := fmt.Sprintf(":%s", cfg.Port)
 	fmt.Printf("dl-go starting on http://localhost:%s\n", cfg.Port)
 	fmt.Printf("Data directory: %s\n", cfg.DataDir)
 	fmt.Printf("Speed limit: %.1f MB/s\n", cfg.SpeedLimitMBPS)
 
-	// Create HTTP server
-	srv := &http.Server{
-		Addr:    addr,
-		Handler: s.Handler(),
-	}
+	httpSrv := &http.Server{Addr: addr, Handler: srv.Handler()}
 
-	// Create listener
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to listen on %s: %v\n", addr, err)
 		os.Exit(1)
 	}
 
-	// Start server in background
 	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
 			os.Exit(1)
 		}
 	}()
 
-	// Wait for context cancellation
 	<-ctx.Done()
 
-	// Shutdown server with 10s timeout
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
-
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "Server shutdown error: %v\n", err)
 	}
 
-	// Final state save on shutdown
-	if err := q.Save(); err != nil {
+	if err := repo.Save(); err != nil {
 		fmt.Fprintf(os.Stderr, "Final save failed: %v\n", err)
 	}
 }

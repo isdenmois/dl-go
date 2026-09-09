@@ -45,7 +45,7 @@ func Load(dataDir string) (*Config, error) {
 	if v := os.Getenv("DL_DATA_DIR"); v != "" {
 		cfg.DataDir = v
 	}
-	if v := os.Getenv("DL_PORT"); v != "" {
+	if v := os.Getenv("PORT"); v != "" {
 		cfg.Port = v
 	}
 

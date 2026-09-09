@@ -23,7 +23,7 @@
 ```
 
 **Data flow:**
-1. **Config** (`internal/config`): Loads defaults → JSON file (`data/config.json`) → ENV overrides (`DL_DATA_DIR`, `DL_PORT`).
+1. **Config** (`internal/config`): Loads defaults → JSON file (`data/config.json`) → ENV overrides (`DL_DATA_DIR`, `PORT`).
 2. **Queue** (`internal/queue`): Thread-safe task store (`sync.RWMutex`). Tasks flow through a buffered channel (`chan *DownloadTask`, capacity 1000) to the downloader. State persists to `data/state/state.json`.
 3. **Downloader** (`internal/downloader`): Background goroutine consumes from the channel. Uses `golang.org/x/time/rate` for byte-level throttling. Supports HTTP Range resume and exponential backoff retries.
 4. **Server** (`internal/server`): Chi router with middleware (Logger, Recoverer, Timeout 30s). Serves the embedded web UI at `GET /` and REST API under `/api/*`.
@@ -51,7 +51,7 @@ go run .                    # defaults: port 8080, data dir ./data
 go run . -port=9090 -data-dir=./data
 
 # Run with env overrides
-DL_PORT=9090 DL_DATA_DIR=./data go run .
+PORT=9090 DL_DATA_DIR=./data go run .
 
 # Test (no test files currently exist)
 go test ./...
