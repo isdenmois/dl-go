@@ -7,13 +7,13 @@ import (
 )
 
 // Config holds application configuration
- type Config struct {
-	DataDir          string  `json:"data_dir"`
-	Port             string  `json:"port"`
-	SpeedLimitMBPS   float64 `json:"speed_limit_mbps"`
-	MaxRetries       int     `json:"max_retries"`
-	RetryBaseDelayMS int     `json:"retry_base_delay_ms"`
-	SpeedPresets   []float64 `json:"speed_presets"`
+type Config struct {
+	DataDir          string    `json:"data_dir"`
+	Port             string    `json:"port"`
+	SpeedLimitMBPS   float64   `json:"speed_limit_mbps"`
+	MaxRetries       int       `json:"max_retries"`
+	RetryBaseDelayMS int       `json:"retry_base_delay_ms"`
+	SpeedPresets     []float64 `json:"speed_presets"`
 }
 
 // Default returns the default configuration
@@ -22,8 +22,8 @@ func Default() *Config {
 		DataDir:          "./data",
 		Port:             "8080",
 		SpeedLimitMBPS:   10.0,
-		MaxRetries:       3,
-		RetryBaseDelayMS: 2000,
+		MaxRetries:       8,
+		RetryBaseDelayMS: 10000,
 		SpeedPresets:     []float64{3.0, 5.0, 8.0, 10.0},
 	}
 }

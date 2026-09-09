@@ -4,8 +4,8 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"io/fs"
+	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -20,7 +20,7 @@ import (
 var webFS embed.FS
 
 // Server holds the HTTP server state
- type Server struct {
+type Server struct {
 	queue      *queue.Queue
 	config     *config.Config
 	downloader *downloader.Downloader
@@ -131,6 +131,7 @@ func (s *Server) handleCancelUrl(w http.ResponseWriter, r *http.Request) {
 	// Save state after cancel
 	s.queue.Save()
 
+	writeEmptyJSON(w)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -153,6 +154,7 @@ func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
 	// Save state after pause
 	s.queue.Save()
 
+	writeEmptyJSON(w)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -175,6 +177,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	// Save state after resume
 	s.queue.Save()
 
+	writeEmptyJSON(w)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -212,9 +215,9 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 // handleUpdateConfig updates config
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		SpeedLimitMBPS   *float64 `json:"speed_limit_mbps"`
-		MaxRetries       *int     `json:"max_retries"`
-		RetryBaseDelayMS *int     `json:"retry_base_delay_ms"`
+		SpeedLimitMBPS   *float64   `json:"speed_limit_mbps"`
+		MaxRetries       *int       `json:"max_retries"`
+		RetryBaseDelayMS *int       `json:"retry_base_delay_ms"`
 		SpeedPresets     *[]float64 `json:"speed_presets"`
 	}
 
@@ -251,4 +254,8 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)
+}
+
+func writeEmptyJSON(w http.ResponseWriter) {
+	writeJSON(w, map[string]interface{}{})
 }

@@ -141,9 +141,11 @@ func (d *Downloader) executeDownload(ctx context.Context, task *queue.DownloadTa
 	}
 	defer file.Close()
 
-	// Create client with 30s timeout per chunk
+	// Create client with 30s response header timeout
 	client := &http.Client{
-		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
 	}
 
 	// Create request
@@ -234,6 +236,12 @@ func (d *Downloader) executeDownload(ctx context.Context, task *queue.DownloadTa
 		}
 		if err != nil && err != io.ErrUnexpectedEOF {
 			return fmt.Errorf("read: %w", err)
+		}
+		// Check for context cancellation after read
+		if ctx.Err() != nil {
+			task.Status = queue.StatusPaused
+			d.queue.UpdateTask(task.ID, map[string]interface{}{"status": task.Status})
+			return nil
 		}
 
 		// Write chunk
