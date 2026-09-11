@@ -2,10 +2,10 @@ import userEvent from '@testing-library/user-event'
 import { render, screen } from '@testing-library/vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { describe, expect, it } from 'vitest'
-import SpeedControl from '../components/SpeedControl.vue'
 import { useDownloadsStore } from '../stores/downloads'
 import { installMockFetch, jsonRes } from '../test/mockFetch'
 import type { Config } from '../types'
+import SpeedControl from './SpeedControl.vue'
 
 function renderWithConfig(cfg: Partial<Config>) {
   const pinia = createPinia()
@@ -26,9 +26,12 @@ function mockConfigPatches() {
 
 describe('SpeedControl', () => {
   it('select offers Unlimited and the configured presets', () => {
+    // arrange
     renderWithConfig({ speed_presets: [3, 5, 8] })
     const select = screen.getByRole('combobox')
     const labels = Array.from(select.querySelectorAll('option')).map((o) => o.textContent)
+
+    // assert
     expect(labels).toContain('Unlimited')
     expect(labels).toContain('3 MB/s')
     expect(labels).toContain('5 MB/s')
@@ -36,10 +39,15 @@ describe('SpeedControl', () => {
   })
 
   it('clicking a preset chip issues PATCH /api/config with { speed_limit_mbps }', async () => {
+    // arrange
     const user = userEvent.setup()
     const fn = mockConfigPatches()
     renderWithConfig({ speed_presets: [3, 5, 8], speed_limit_mbps: 3 })
+
+    // act
     await user.click(screen.getByRole('button', { name: '5' }))
+
+    // assert
     await vi.waitFor(() => {
       expect(fn).toHaveBeenCalledWith(
         '/api/config',
@@ -52,11 +60,16 @@ describe('SpeedControl', () => {
   })
 
   it('custom input + Apply sends the typed value', async () => {
+    // arrange
     const user = userEvent.setup()
     const fn = mockConfigPatches()
     renderWithConfig({ speed_presets: [3, 5, 8] })
+
+    // act
     await user.type(screen.getByPlaceholderText('custom'), '7.5')
     await user.click(screen.getByRole('button', { name: 'Apply' }))
+
+    // assert
     await vi.waitFor(() => {
       expect(fn).toHaveBeenCalledWith(
         '/api/config',

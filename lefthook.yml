@@ -1,0 +1,29 @@
+# Git hooks managed by lefthook (https://lefthook.dev)
+# Install/update hooks with: just hooks
+pre-commit:
+  commands:
+    # Format Go (staged files only, re-staged automatically)
+    gofmt:
+      glob: "*.go"
+      run: gofmt -w {staged_files}
+      stage_fixed: true
+    # Format web (Biome: formatting + safe fixes)
+    biome-format:
+      glob: "web/**"
+      run: cd web && bun run format
+    # Lint Go
+    go-vet:
+      glob: "*.go"
+      run: go vet ./...
+    # Lint web (runs after format — commands execute sequentially)
+    biome-lint:
+      glob: "web/**"
+      run: cd web && bun run lint
+
+pre-push:
+  parallel: true
+  commands:
+    go-test:
+      run: just test
+    web-test:
+      run: just web-test

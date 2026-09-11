@@ -9,6 +9,13 @@ web-dev:
 web-lint:
 	cd web && bun run lint
 
+web-test:
+	cd web && bun run test
+
+# Install/update git hooks (lefthook: format+lint on pre-commit, tests on pre-push)
+hooks:
+	cd web && bunx lefthook install
+
 # Run Go backend and Vite frontend dev server together
 dev:
 	go run . -port=8080 &
@@ -20,6 +27,9 @@ build: web-build
 
 test:
 	go test ./...
+
+lint:
+	go vet ./...
 
 format:
 	gofmt -w .

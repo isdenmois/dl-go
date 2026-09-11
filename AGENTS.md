@@ -62,9 +62,11 @@ Hexagonal (ports-and-adapters) architecture. The innermost `domain` layer declar
 | `internal/infrastructure/download/` | `HTTPEngine` — throttled HTTP, Range resume, progress reporting through repo |
 | `internal/infrastructure/persistence/` | `JSONRepository` — file-backed task storage with state serialization |
 | `data/` | Runtime data: downloads, `config.json`, `state/state.json` (gitignored) |
-| `web/` | Vue 3 frontend: components, Pinia store, UnoCSS styling, Vite build → `internal/presentation/web/dist`; Vitest tests under `src/__tests__/` |
+| `web/` | Vue 3 frontend: components, Pinia store, UnoCSS styling, Vite build → `internal/presentation/web/dist`; Vitest tests colocated next to the files they test (e.g. `src/components/TaskCard.test.ts`); shared helpers in `src/test/` |
 
 ## Development Commands
+
+```
 # Build (must build frontend before `go build` so the embed target exists)
 just web-build        # → internal/presentation/web/dist (bun install + vite build)
 just build           # → dist/dl-go (web-build then go build)
@@ -84,7 +86,17 @@ just test                 # → go test ./...
 
 # Test (frontend)
 bun run test             # → vitest run  (also: `bun run typecheck`, `bun run build`)
+
+# Lint / format
+just lint             # → go vet ./...
+just web-lint         # → biome check (run from web/)
+just format           # → gofmt + biome check --write (whole repo)
+
+# Git hooks (lefthook: format+lint on pre-commit, tests on pre-push)
+just hooks            # install/update hooks (also automatic via bun install in web/)
 ```
+
+**Git hooks (lefthook):** configured in `lefthook.yml`; lefthook is a devDependency of `web/` (listed in `trustedDependencies` so its postinstall registers hooks on `bun install`). Pre-commit: `gofmt` on staged `*.go` (fixes auto-staged), `go vet ./...`, Biome format + lint when `web/**` files are staged. Pre-push: `just test` + `just web-test` in parallel.
 
 ## Code Conventions & Common Patterns
 
@@ -178,15 +190,16 @@ bun run test             # → vitest run  (also: `bun run typecheck`, `bun run 
   - `github.com/stretchr/testify` — testing assertions
   - `golang.org/x/time` — rate limiting
   - `go.yaml.in/yaml/v3` — indirect
-- **Frontend tooling:** Bun (package manager), Vite 7 (bundler/dev server), Vue 3.5 (UI framework), Pinia 3 (state store), wretch (HTTP client), UnoCSS 66 (utility classes, compiled into the single-file build), TypeScript 5, Vitest 3 + @vue/test-utils (unit tests).
+- **Frontend tooling:** Bun (package manager), Vite 7 (bundler/dev server), Vue 3.5 (UI framework), Pinia 3 (state store), wretch (HTTP client), UnoCSS 66 (utility classes, compiled into the single-file build), TypeScript 5, Vitest 3 + @vue/test-utils (unit tests), Biome 2 (lint + format).
 - **Build tool:** [`just`](https://github.com/casey/just) (justfile at repo root)
+- **Git hooks:** [`lefthook`](https://lefthook.dev) (`lefthook.yml` at repo root, binary from `web/` devDependencies)
 - **Docker:** Multi-stage `Dockerfile` (Vite build → Go build), privilege drop via `entrypoint.sh` (`setpriv`), `DL_DATA_DIR` volume.
 - **Web UI:** Vue SPA built by Vite into a single HTML file at `internal/presentation/web/dist/index.html`, embedded via `//go:embed web/dist` and served at `GET /`.
 - **Data directory:** `./data` by default; override with `-data-dir` flag or `DL_DATA_DIR` env. Gitignored.
 
 ## Testing & QA
 
-**Two suites run separately.** Backend with `just test` (`go test ./...`); frontend with `bun run test` (vitest in jsdom, run from `web/`). Coverage:
+**Two suites run separately.** Backend with `just test` (`go test ./...`); frontend with `bun run test` (vitest in jsdom, run from `web/`). Both suites also run automatically on `git push` via lefthook. Coverage:
 
 | Package | Tests cover |
 |---|---|
