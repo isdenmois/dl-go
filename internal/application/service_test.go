@@ -59,12 +59,14 @@ func (r *fakeRepo) GetTask(id string) *domain.DownloadTask {
 	return nil
 }
 
-func (r *fakeRepo) SetProgress(id string, size, totalSize int64) {
+func (r *fakeRepo) SetProgress(id string, size, totalSize int64, speedMBPS float64, durationMS int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if t, ok := r.tasks[id]; ok {
 		t.Size = size
 		t.TotalSize = totalSize
+		t.Speed = speedMBPS
+		t.Duration = durationMS
 	}
 }
 

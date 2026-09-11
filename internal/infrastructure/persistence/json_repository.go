@@ -99,13 +99,16 @@ func (r *JSONRepository) GetTask(id string) *domain.DownloadTask {
 	return nil
 }
 
-// SetProgress updates the downloaded/total byte counts in place.
-func (r *JSONRepository) SetProgress(id string, size, totalSize int64) {
+// SetProgress updates the downloaded/total byte counts, live speed, and
+// elapsed duration in place.
+func (r *JSONRepository) SetProgress(id string, size, totalSize int64, speedMBPS float64, durationMS int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if t, ok := r.tasks[id]; ok {
 		t.Size = size
 		t.TotalSize = totalSize
+		t.Speed = speedMBPS
+		t.Duration = durationMS
 	}
 }
 

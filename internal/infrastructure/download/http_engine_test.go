@@ -73,6 +73,31 @@ func TestDownload_Success(t *testing.T) {
 	assert.Equal(t, int64(1024), repo.GetTask("t1").TotalSize)
 }
 
+// TestDownload_PublishesSpeedAndDuration verifies the engine publishes a
+// positive average speed and a non-negative elapsed duration on completion.
+func TestDownload_PublishesSpeedAndDuration(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := make([]byte, 4096)
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	repo := seedRepo(t, dir, "t1", server.URL+"/file.bin")
+	engine := NewHTTPEngine(dir, repo)
+	task := &domain.DownloadTask{ID: "t1", URL: server.URL + "/file.bin"}
+
+	require.NoError(t, engine.Download(context.Background(), task))
+
+	got := repo.GetTask("t1")
+	assert.Greater(t, got.Speed, 0.0)
+	assert.GreaterOrEqual(t, got.Duration, int64(0))
+	assert.Equal(t, int64(4096), got.Size)
+	assert.Equal(t, int64(4096), got.TotalSize)
+}
+
 func TestDownload_HTTPErrorStatus(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)

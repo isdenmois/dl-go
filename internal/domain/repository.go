@@ -10,8 +10,9 @@ type TaskRepository interface {
 	GetStatus() []*DownloadTask
 	// GetTask returns a deep copy of a single task by ID, or nil if absent.
 	GetTask(id string) *DownloadTask
-	// SetProgress updates the downloaded/total byte counts in place.
-	SetProgress(id string, size, totalSize int64)
+	// SetProgress updates the downloaded/total byte counts, live speed (MB/s),
+	// and elapsed duration (ms) in place.
+	SetProgress(id string, size, totalSize int64, speedMBPS float64, durationMS int64)
 	// SetRetries updates the retry count in place.
 	SetRetries(id string, retries int)
 	// SetStatus updates the status (and optional error message) in place.

@@ -127,12 +127,25 @@ func (e *HTTPEngine) Download(ctx context.Context, task *domain.DownloadTask) er
 	}
 
 	totalSize := computeTotalSize(resp, existingSize)
-	size := existingSize
-	e.repo.SetProgress(task.ID, size, totalSize)
+	e.repo.SetProgress(task.ID, existingSize, totalSize, 0, 0)
 
 	buf := make([]byte, chunkSize)
-	startTime := time.Now()
-	var downloaded int64
+	startTime := time.Now()     // window start: decides when to publish
+	downloadStart := time.Now() // transfer start: drives duration and speed
+	var downloaded int64        // bytes read since transfer start (for speed)
+
+	// publish records the current size plus live speed and elapsed duration.
+	// Size is the session total (existing + downloaded) so it stays exact no
+	// matter when the window fires; speed is the average over the whole
+	// transfer, which stays correct on resume.
+	publish := func() {
+		elapsed := time.Since(downloadStart)
+		speed := 0.0
+		if elapsed > 0 {
+			speed = float64(downloaded) / elapsed.Seconds() / (1024 * 1024)
+		}
+		e.repo.SetProgress(task.ID, existingSize+downloaded, totalSize, speed, elapsed.Milliseconds())
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -163,15 +176,12 @@ func (e *HTTPEngine) Download(ctx context.Context, task *domain.DownloadTask) er
 		// Publish progress every 500ms through the locked repo path so it never
 		// races the API read path or the state-save ticker.
 		if time.Since(startTime) >= progressEvery {
-			size += downloaded
-			e.repo.SetProgress(task.ID, size, totalSize)
+			publish()
 			startTime = time.Now()
-			downloaded = 0
 		}
 	}
 
-	size += downloaded
-	e.repo.SetProgress(task.ID, size, totalSize)
+	publish()
 	return nil
 }
 

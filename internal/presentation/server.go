@@ -20,7 +20,7 @@ import (
 	"dl-go/internal/domain"
 )
 
-//go:embed web/*
+//go:embed web/dist
 var content embed.FS
 
 // Server exposes the download manager over HTTP.
@@ -53,9 +53,9 @@ func (s *Server) Handler() http.Handler {
 	return r
 }
 
-// handleIndex serves the embedded single-file UI.
+// handleIndex serves the embedded single-file web UI.
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	data, err := content.ReadFile("web/index.html")
+	data, err := content.ReadFile("web/dist/index.html")
 	if err != nil {
 		http.Error(w, "UI asset missing", http.StatusInternalServerError)
 		return

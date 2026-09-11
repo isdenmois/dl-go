@@ -24,7 +24,7 @@ func TestSaveLoad_RoundTrip(t *testing.T) {
 	repo := NewJSONRepository(dir)
 	require.NoError(t, repo.Add(task("a", "https://example.com/a")))
 	require.NoError(t, repo.Add(task("b", "https://example.com/b")))
-	repo.SetProgress("a", 100, 1000)
+	repo.SetProgress("a", 100, 1000, 0, 0)
 	repo.SetStatus("b", domain.StatusCompleted, "")
 
 	// live in-memory tracking is preserved
@@ -55,7 +55,7 @@ func TestSave_ExcludesDroppedFieldsAndCompleted(t *testing.T) {
 	dir := t.TempDir()
 	repo := NewJSONRepository(dir)
 	require.NoError(t, repo.Add(task("a", "https://example.com/a")))
-	repo.SetProgress("a", 100, 1000)
+	repo.SetProgress("a", 100, 1000, 0, 0)
 	require.NoError(t, repo.Add(task("b", "https://example.com/b")))
 	repo.SetStatus("b", domain.StatusCompleted, "")
 	require.NoError(t, repo.Save())
@@ -185,8 +185,10 @@ func TestCancel_DeletesPartialFile(t *testing.T) {
 func TestSetProgress(t *testing.T) {
 	repo := NewJSONRepository(t.TempDir())
 	require.NoError(t, repo.Add(task("a", "https://example.com/a")))
-	repo.SetProgress("a", 500, 2000)
+	repo.SetProgress("a", 500, 2000, 2.5, 1234)
 	got := repo.GetTask("a")
 	assert.Equal(t, int64(500), got.Size)
 	assert.Equal(t, int64(2000), got.TotalSize)
+	assert.Equal(t, 2.5, got.Speed)
+	assert.Equal(t, int64(1234), got.Duration)
 }

@@ -1,0 +1,216 @@
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useDownloadsStore } from '../stores/downloads'
+import { installMockFetch, jsonRes } from '../test/mockFetch'
+import type { Config, DownloadTask } from '../types'
+
+function task(
+  over: Partial<DownloadTask> & { id: string; status: DownloadTask['status'] },
+): DownloadTask {
+  return {
+    url: 'http://x',
+    retries: 0,
+    size: 0,
+    duration_ms: 0,
+    speed_mbps: 0,
+    total_size: 0,
+    ...over,
+  }
+}
+
+const cfg = (over: Partial<Config> = {}): Config => ({
+  data_dir: '/d',
+  port: '8080',
+  speed_limit_mbps: 5,
+  max_retries: 3,
+  retry_base_delay_ms: 1000,
+  speed_presets: [3, 5],
+  ...over,
+})
+
+describe('downloads store', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('refresh() populates tasks only, not config', async () => {
+    const tasks = [task({ id: '1', status: 'downloading' })]
+    const config = cfg()
+    const fn = installMockFetch((url) => {
+      if (url === '/api/downloads') return jsonRes(tasks)
+      if (url === '/api/config') return jsonRes(config)
+      return jsonRes({})
+    })
+    const store = useDownloadsStore()
+    await store.refresh()
+    expect(store.tasks).toEqual(tasks)
+    const configCalls = fn.mock.calls.filter(([url]) => url === '/api/config')
+    expect(configCalls).toHaveLength(0)
+  })
+
+  it('refreshConfig() populates config', async () => {
+    const config = cfg()
+    installMockFetch((url) => {
+      if (url === '/api/config') return jsonRes(config)
+      if (url === '/api/downloads') return jsonRes([])
+      return jsonRes({})
+    })
+    const store = useDownloadsStore()
+    await store.refreshConfig()
+    expect(store.config).toEqual(config)
+  })
+
+  it('sortedTasks orders downloading, pending, paused, failed, completed', async () => {
+    installMockFetch((url) => {
+      if (url === '/api/downloads')
+        return jsonRes([
+          task({ id: 'c', status: 'completed' }),
+          task({ id: 'p', status: 'pending' }),
+          task({ id: 'd', status: 'downloading' }),
+          task({ id: 'f', status: 'failed' }),
+          task({ id: 'pa', status: 'paused' }),
+        ])
+      if (url === '/api/config') return jsonRes(cfg())
+      return jsonRes({})
+    })
+    const store = useDownloadsStore()
+    await store.refresh()
+    expect(store.sortedTasks.map((t) => t.id)).toEqual(['d', 'p', 'pa', 'f', 'c'])
+  })
+
+  it('refresh() keeps previous state when fetch rejects', async () => {
+    const keep = [task({ id: '1', status: 'downloading' })]
+    installMockFetch((url) => {
+      if (url === '/api/downloads') return jsonRes(keep)
+      if (url === '/api/config') return jsonRes(cfg())
+      return jsonRes({})
+    })
+    const store = useDownloadsStore()
+    await store.refresh()
+    expect(store.tasks).toEqual(keep)
+
+    installMockFetch(() => {
+      throw new Error('network down')
+    })
+    await store.refresh()
+    expect(store.tasks).toEqual(keep)
+  })
+
+  it('addUrls toasts per-URL errors from the mocked AddResult', async () => {
+    installMockFetch((url, opts) => {
+      if (url === '/api/downloads' && opts?.method === 'POST')
+        return jsonRes({ added: [], errors: ['http://bad: empty URL'] })
+      if (url === '/api/downloads') return jsonRes([])
+      if (url === '/api/config') return jsonRes(cfg())
+      return jsonRes({})
+    })
+    const store = useDownloadsStore()
+    await store.addUrls(['http://bad'])
+    expect(store.toast).toContain('http://bad: empty URL')
+  })
+
+  it('setSpeed issues PATCH /api/config with { speed_limit_mbps }', async () => {
+    const fn = installMockFetch((url, opts) => {
+      if (url === '/api/config' && opts?.method === 'PATCH') return jsonRes({})
+      if (url === '/api/downloads') return jsonRes([])
+      if (url === '/api/config') return jsonRes(cfg())
+      return jsonRes({})
+    })
+    const store = useDownloadsStore()
+    await store.setSpeed(7)
+    const call = fn.mock.calls.find(([, opts]) => opts?.method === 'PATCH')
+    expect(call?.[0]).toBe('/api/config')
+    expect(call?.[1]?.body).toBe(JSON.stringify({ speed_limit_mbps: 7 }))
+  })
+})
+
+describe('polling loop', () => {
+  function downloadCalls(calls: Array<[string, RequestInit?]>): number {
+    return calls.filter(([url]) => url === '/api/downloads').length
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('polls ~1 s while a task is active', async () => {
+    const fetchMock = installMockFetch((url) =>
+      url === '/api/downloads' ? jsonRes([{ status: 'downloading', id: '1' }]) : jsonRes({}),
+    )
+    const store = useDownloadsStore()
+    await store.refresh()
+    store.startPolling()
+
+    await vi.advanceTimersByTimeAsync(3000)
+
+    expect(downloadCalls(fetchMock.mock.calls)).toBeGreaterThanOrEqual(3)
+  })
+
+  it('polls ~15 s when idle', async () => {
+    const fetchMock = installMockFetch((url) =>
+      url === '/api/downloads' ? jsonRes([]) : jsonRes({}),
+    )
+    const store = useDownloadsStore()
+    await store.refresh()
+    store.startPolling()
+
+    await vi.advanceTimersByTimeAsync(3000)
+
+    expect(downloadCalls(fetchMock.mock.calls)).toBe(1)
+  })
+
+  it('stops after stopPolling', async () => {
+    const fetchMock = installMockFetch((url) =>
+      url === '/api/downloads' ? jsonRes([{ status: 'downloading', id: '1' }]) : jsonRes({}),
+    )
+    const store = useDownloadsStore()
+    await store.refresh()
+    store.startPolling()
+
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(downloadCalls(fetchMock.mock.calls)).toBeGreaterThanOrEqual(3)
+
+    store.stopPolling()
+    const before = downloadCalls(fetchMock.mock.calls)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(downloadCalls(fetchMock.mock.calls)).toBe(before)
+  })
+
+  it('manual refresh resets the poll timer', async () => {
+    const fetchMock = installMockFetch((url) =>
+      url === '/api/downloads' ? jsonRes([{ status: 'downloading', id: '1' }]) : jsonRes({}),
+    )
+    const store = useDownloadsStore()
+    await store.refresh()
+    store.startPolling()
+
+    await vi.advanceTimersByTimeAsync(900)
+    await store.refresh() // resets timer: next poll at t=1900, not t=1000
+    await vi.advanceTimersByTimeAsync(900)
+    expect(downloadCalls(fetchMock.mock.calls)).toBe(2)
+
+    await vi.advanceTimersByTimeAsync(200)
+    expect(downloadCalls(fetchMock.mock.calls)).toBe(3)
+  })
+
+  it('refresh after stopPolling does not restart polling', async () => {
+    const fetchMock = installMockFetch((url) =>
+      url === '/api/downloads' ? jsonRes([{ status: 'downloading', id: '1' }]) : jsonRes({}),
+    )
+    const store = useDownloadsStore()
+    await store.refresh()
+    store.startPolling()
+    await vi.advanceTimersByTimeAsync(1000)
+    store.stopPolling()
+
+    const before = downloadCalls(fetchMock.mock.calls)
+    await store.refresh()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(downloadCalls(fetchMock.mock.calls)).toBe(before + 1)
+  })
+})

@@ -1,2 +1,4 @@
-data/
+/data/
 dist/
+node_modules/
+internal/presentation/web/dist/*
