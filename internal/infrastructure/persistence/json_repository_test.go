@@ -110,6 +110,49 @@ func TestLoad_MissingFile_NoOp(t *testing.T) {
 	assert.Empty(t, repo.GetStatus())
 }
 
+// TestLoad_CorruptFile_QuarantinesAndStartsEmpty verifies a corrupt state file
+// is moved to state.json.corrupt — so the next Save cannot overwrite the only
+// copy — and the repository starts empty with a working fresh Save.
+func TestLoad_CorruptFile_QuarantinesAndStartsEmpty(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "state"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "state", "state.json"), []byte("{corrupt"), 0o644))
+
+	repo := NewJSONRepository(dir)
+	err := repo.Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "corrupt")
+	assert.Empty(t, repo.GetStatus())
+
+	// The corrupt file was moved aside, not left in place to be clobbered.
+	_, statErr := os.Stat(filepath.Join(dir, "state", "state.json"))
+	assert.True(t, os.IsNotExist(statErr))
+	backup, readErr := os.ReadFile(filepath.Join(dir, "state", "state.json.corrupt"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "{corrupt", string(backup))
+
+	// A fresh save writes a new, valid state file.
+	require.NoError(t, repo.Add(task("a", "https://example.com/a")))
+	require.NoError(t, repo.Save())
+	data, readErr := os.ReadFile(filepath.Join(dir, "state", "state.json"))
+	require.NoError(t, readErr)
+	assert.Contains(t, string(data), "https://example.com/a")
+}
+
+// TestSave_AtomicNoTempLeftovers verifies Save leaves no temp files behind.
+func TestSave_AtomicNoTempLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	repo := NewJSONRepository(dir)
+	require.NoError(t, repo.Add(task("a", "https://example.com/a")))
+	require.NoError(t, repo.Save())
+	require.NoError(t, repo.Save()) // overwrite in place
+
+	entries, err := os.ReadDir(filepath.Join(dir, "state"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "state.json", entries[0].Name())
+}
+
 // TestAdd_DuplicateURL verifies an active duplicate URL is rejected.
 func TestAdd_DuplicateURL(t *testing.T) {
 	repo := NewJSONRepository(t.TempDir())

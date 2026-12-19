@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -27,6 +29,9 @@ var content embed.FS
 type Server struct {
 	service *application.DownloadService
 	config  *config.Config
+	// cfgMu guards concurrent access to the config fields: PATCH handlers
+	// mutate them while GET handlers read them.
+	cfgMu sync.Mutex
 }
 
 // NewServer builds a server wired to the service and config.
@@ -122,7 +127,20 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 
 // handleGetConfig returns the current config.
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.config)
+	s.cfgMu.Lock()
+	snapshot := s.configSnapshotLocked()
+	s.cfgMu.Unlock()
+	writeJSON(w, http.StatusOK, snapshot)
+}
+
+// configSnapshotLocked copies the config (including its slice fields) so it can
+// be marshaled without holding the lock. Callers must hold cfgMu.
+func (s *Server) configSnapshotLocked() config.Config {
+	cp := *s.config
+	if s.config.SpeedPresets != nil {
+		cp.SpeedPresets = slices.Clone(s.config.SpeedPresets)
+	}
+	return cp
 }
 
 type configPatch struct {
@@ -132,8 +150,9 @@ type configPatch struct {
 	SpeedPresets     *[]float64 `json:"speed_presets"`
 }
 
-// handleUpdateConfig applies config changes: speed via the service (and throttle),
-// the rest on the config value, then persists config.json.
+// handleUpdateConfig applies config changes: speed via the service (and
+// throttle), retry policy via the service so it applies without a restart,
+// then persists config.json. All config access is serialized under cfgMu.
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	var patch configPatch
 	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
@@ -141,32 +160,36 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.cfgMu.Lock()
 	if patch.SpeedLimitMBPS != nil {
-		mbps := *patch.SpeedLimitMBPS
-		if mbps < 0 {
-			mbps = 0
-		}
-		if mbps > 1000 {
-			mbps = 1000
-		}
-		s.service.SetSpeed(mbps)
-		s.config.SpeedLimitMBPS = mbps
+		// SetSpeed normalizes the limit (non-positive = unlimited, high values
+		// clamp) and the effective value is what gets persisted.
+		s.config.SpeedLimitMBPS = s.service.SetSpeed(*patch.SpeedLimitMBPS)
 	}
-	if patch.MaxRetries != nil {
-		s.config.MaxRetries = *patch.MaxRetries
-	}
-	if patch.RetryBaseDelayMS != nil {
-		s.config.RetryBaseDelayMS = *patch.RetryBaseDelayMS
+	if patch.MaxRetries != nil || patch.RetryBaseDelayMS != nil {
+		maxRetries, retryBaseMS := s.config.MaxRetries, s.config.RetryBaseDelayMS
+		if patch.MaxRetries != nil {
+			maxRetries = max(0, *patch.MaxRetries)
+		}
+		if patch.RetryBaseDelayMS != nil {
+			retryBaseMS = max(0, *patch.RetryBaseDelayMS)
+		}
+		s.config.MaxRetries = maxRetries
+		s.config.RetryBaseDelayMS = retryBaseMS
+		s.service.SetRetryPolicy(maxRetries, time.Duration(retryBaseMS)*time.Millisecond)
 	}
 	if patch.SpeedPresets != nil {
-		s.config.SpeedPresets = *patch.SpeedPresets
+		s.config.SpeedPresets = slices.Clone(*patch.SpeedPresets)
 	}
+	saveErr := s.config.Save(s.config.DataDir)
+	snapshot := s.configSnapshotLocked()
+	s.cfgMu.Unlock()
 
-	if err := s.config.Save(s.config.DataDir); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	if saveErr != nil {
+		writeError(w, http.StatusInternalServerError, saveErr)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.config)
+	writeJSON(w, http.StatusOK, snapshot)
 }
 
 // mapError translates domain sentinel errors to HTTP status codes.

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -154,6 +156,34 @@ func (e *fakeEngine) SetRateLimit(bytesPerSec int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.rateLimit = bytesPerSec
+}
+
+// limit returns the last rate limit the engine was given.
+func (e *fakeEngine) limit() int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.rateLimit
+}
+
+// failingEngine always fails and counts attempts.
+type failingEngine struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (e *failingEngine) Download(ctx context.Context, task *domain.DownloadTask) error {
+	e.mu.Lock()
+	e.calls++
+	e.mu.Unlock()
+	return errors.New("boom")
+}
+
+func (e *failingEngine) SetRateLimit(int64) {}
+
+func (e *failingEngine) attempts() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
 }
 
 // newServer builds a server wired to in-memory fakes and a temp-dir config.
@@ -307,6 +337,81 @@ func TestHandleSetSpeed_Clamps(t *testing.T) {
 	rec := do(s.Handler(), http.MethodPatch, "/api/config", `{"speed_limit_mbps":2000}`)
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, 1000.0, cfg.SpeedLimitMBPS) // clamped, not rejected
+}
+
+// TestHandleSetSpeed_Unlimited verifies the -1 sentinel (the UI's "No limit"
+// button) persists as-is and leaves the engine unthrottled.
+func TestHandleSetSpeed_Unlimited(t *testing.T) {
+	eng := &fakeEngine{}
+	svc := application.NewDownloadService(newFakeRepo(), eng, 8, 0)
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	s := NewServer(svc, cfg)
+
+	rec := do(s.Handler(), http.MethodPatch, "/api/config", `{"speed_limit_mbps":-1}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, -1.0, cfg.SpeedLimitMBPS)
+	assert.LessOrEqual(t, eng.limit(), int64(0))
+}
+
+// TestHandleSetSpeed_ZeroIsUnlimited verifies 0 normalizes to the unlimited
+// sentinel instead of silently meaning "default 10 MB/s".
+func TestHandleSetSpeed_ZeroIsUnlimited(t *testing.T) {
+	eng := &fakeEngine{}
+	svc := application.NewDownloadService(newFakeRepo(), eng, 8, 0)
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	s := NewServer(svc, cfg)
+
+	rec := do(s.Handler(), http.MethodPatch, "/api/config", `{"speed_limit_mbps":0}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, -1.0, cfg.SpeedLimitMBPS)
+	assert.LessOrEqual(t, eng.limit(), int64(0))
+}
+
+// TestHandleUpdateConfig_RetryPolicyAppliesWithoutRestart verifies a patched
+// retry policy reaches the running service: the next task uses the new attempt
+// count instead of the one from startup.
+func TestHandleUpdateConfig_RetryPolicyAppliesWithoutRestart(t *testing.T) {
+	eng := &failingEngine{}
+	svc := application.NewDownloadService(newFakeRepo(), eng, 8, 0)
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	cfg.RetryBaseDelayMS = 0 // keep backoff instant, matching the service's policy
+	s := NewServer(svc, cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go svc.Run(ctx)
+	h := s.Handler()
+
+	// Default policy: 8 retries -> 9 attempts before the task fails.
+	addURL(t, h, "https://example.com/one")
+	require.Eventually(t, func() bool { return eng.attempts() == 9 }, 2*time.Second, 5*time.Millisecond)
+
+	// Patch to 1 retry; a new task must now make exactly 2 attempts.
+	rec := do(h, http.MethodPatch, "/api/config", `{"max_retries":1}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	addURL(t, h, "https://example.com/two")
+	require.Eventually(t, func() bool { return eng.attempts() == 11 }, 2*time.Second, 5*time.Millisecond)
+}
+
+// TestHandleConfig_ConcurrentGetPatch is a regression test for a data race
+// between config readers and writers. Run under -race.
+func TestHandleConfig_ConcurrentGetPatch(t *testing.T) {
+	s, _, _ := newServer(t)
+	h := s.Handler()
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := do(h, http.MethodGet, "/api/config", "")
+			assert.Equal(t, http.StatusOK, rec.Code)
+			rec = do(h, http.MethodPatch, "/api/config", `{"speed_limit_mbps":5}`)
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}()
+	}
+	wg.Wait()
 }
 
 func TestHandleGetConfig(t *testing.T) {

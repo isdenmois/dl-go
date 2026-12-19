@@ -37,10 +37,11 @@ func main() {
 	}
 
 	// Load config (JSON defaults, ENV overrides), then apply CLI flags.
+	// A corrupt config file is quarantined as config.json.corrupt and defaults
+	// are returned, so warn and keep running instead of refusing to start.
 	cfg, err := config.Load(dataDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to load config: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "Warning: failed to load config: %v\n", err)
 	}
 	if dataDirFlag != "" {
 		cfg.DataDir = dataDirFlag

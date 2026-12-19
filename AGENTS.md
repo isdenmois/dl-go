@@ -30,10 +30,10 @@ Hexagonal (ports-and-adapters) architecture. The innermost `domain` layer declar
 **Data flow:**
 1. **Config** (`internal/config`): Defaults → JSON file (`data/config.json`) → ENV overrides (`DL_DATA_DIR`, `PORT`).
 2. **Domain** (`internal/domain`): `DownloadTask` entity, `Status` type, state machine (`TransitionTo`), sentinel errors, and two port interfaces — `TaskRepository` and `DownloadEngine`.
-3. **Application** (`internal/application`): `DownloadService` owns the consume loop (buffered channel, capacity 1000), per-task cancellation, and the retry/backoff state machine (`retryBase * 2^(N-1)`).
+3. **Application** (`internal/application`): `DownloadService` owns the consume loop (buffered channel, capacity 1000), per-task cancellation, and the retry/backoff state machine (`retryBase * 2^(N-1)`). Task IDs are UUIDv7.
 4. **Infrastructure** (`internal/infrastructure`):
-   - **Download** (`download.HTTPEngine`): Throttled HTTP transfer with Range-based resume. `golang.org/x/time/rate` token bucket; default 10 MB/s.
-   - **Persistence** (`persistence.JSONRepository`): JSON file at `<dataDir>/state/state.json`. Saves omit completed tasks and live progress; restores skip completed tasks on restart.
+   - **Download** (`download.HTTPEngine`): Throttled HTTP transfer with Range-based resume. `golang.org/x/time/rate` token bucket (swapped atomically); starts at a 10 MB/s default until the loaded config is applied, and `SetRateLimit(<= 0)` means unlimited.
+   - **Persistence** (`persistence.JSONRepository`): JSON file at `<dataDir>/state/state.json`, written atomically (temp + rename). Saves omit completed tasks and live progress; restores skip completed tasks on restart; a corrupt file is quarantined as `state.json.corrupt` instead of being overwritten.
 5. **Presentation** (`internal/presentation`): Chi router with Logger, Recoverer, 30s timeout middleware. Embeds the built frontend at `internal/presentation/web/dist/index.html` (see build pipeline below) and serves it at `GET /`; REST API under `/api/*`.
 
 **Frontend build pipeline:** the Vue source lives in `web/` (Vite `build.outDir` → `internal/presentation/web/dist`). `web/dist/` is gitignored, so `just web-build` (or the Docker build step) must produce it before `go build` (the `//go:embed web/dist` directive requires the directory to exist). `web/` proxies `/api` to the Go server in dev mode.
@@ -56,7 +56,7 @@ Hexagonal (ports-and-adapters) architecture. The innermost `domain` layer declar
 | Path | Purpose |
 |---|---|
 | `internal/domain/` | `DownloadTask` entity, `Status` type, state machine, `TaskRepository`/`DownloadEngine` port interfaces |
-| `internal/application/` | `DownloadService` orchestration: channel loop, retry/backoff, `Enqueue/Pause/Resume/Cancel/SetSpeed/Save` |
+| `internal/application/` | `DownloadService` orchestration: channel loop, retry/backoff, `Enqueue/Pause/Resume/Cancel/SetSpeed/SetRetryPolicy/Save` |
 | `internal/presentation/` | HTTP API (chi), embedded web UI, REST handlers, JSON helpers |
 | `internal/config/` | Config struct, `Default()`, `Load()` (JSON + ENV), `Save()` |
 | `internal/infrastructure/download/` | `HTTPEngine` — throttled HTTP, Range resume, progress reporting through repo |
@@ -121,12 +121,15 @@ just hooks            # install/update hooks (also automatic via bun install in 
 - Periodic state save every 5 seconds via ticker goroutine.
 
 **Channel dispatch:**
-- `push()` is non-blocking (best-effort `select` with `default`): if the channel is full, the task stays in the repository as pending and is picked up when space frees.
+- `queue()` is non-blocking (best-effort `select` with `default`) and dedupes by task ID via a `queued` set: the startup restore and a concurrent `Enqueue` can race on the same task, and deduping guarantees it is processed exactly once. The set is cleared when the loop's iteration for that ID exits.
+- Because a winding-down iteration (pause → cancel) may drop a concurrent `Resume` push, the iteration re-queues the task on exit while it is still pending (`requeueIfPending`), and shutdown uses the guarded `repo.Pause` transition so a newer user action is never clobbered.
+- The loop re-checks the repository before downloading: a task cancelled while queued is skipped, never downloaded (no orphan files).
 - On enqueue failure, the task is rolled back via `repo.Cancel()` and the context error returned.
 
 **Rate limiting:**
-- `golang.org/x/time/rate` token bucket. `SetRateLimit(bytesPerSec <= 0)` falls back to 10 MB/s default.
+- `golang.org/x/time/rate` token bucket held in an `atomic.Pointer[rate.Limiter]` (SetRateLimit runs on API goroutines while downloads read it). `SetRateLimit(bytesPerSec <= 0)` means unlimited (limiter dropped); the service normalizes non-positive speeds to the `UnlimitedSpeedMBPS` (-1) sentinel and clamps above 1000.
 - `WaitN(ctx, len(buf))` called before each read from HTTP response body.
+- `SetRetryPolicy(maxRetries, retryBase)` lets `PATCH /api/config` apply retry changes to the running service without a restart; the loop snapshots the policy per task.
 
 **Download engine (HTTP):**
 - Fresh downloads: `Content-Length` gives total; `Content-Type` checked.
@@ -136,13 +139,15 @@ just hooks            # install/update hooks (also automatic via bun install in 
 
 **State management:**
 - `JSONRepository` owns data dir; deletes partial files on `Cancel`.
-- `Save()` writes `state/state.json` with `persistedTask` shape (drops live progress and completed tasks).
-- `Load()` restores non-terminal tasks on startup so they resume from partials via Range.
+- `Save()` writes `state/state.json` with `persistedTask` shape (drops live progress and completed tasks), atomically via temp file + rename; disk I/O happens outside the repo lock.
+- `Load()` restores non-terminal tasks on startup so they resume from partials via Range. A corrupt `state.json` is moved to `state.json.corrupt` (so the next Save cannot overwrite it) and the error is surfaced; the server still starts. `config.json` behaves the same way (`config.json.corrupt`), and a corrupt config falls back to defaults with a warning instead of refusing to start.
 - `GetStatus()` returns deep copies to prevent external mutation.
 
 **Task ID generation:**
-- 24-character hex string: 16 random bytes + 4 collision-checked index digits.
-- Checks against current queue entries before returning.
+- UUIDv7 (`github.com/google/uuid`): leading 48 bits are a Unix ms timestamp, so IDs sort by creation time; the rest is random. No collision check needed.
+
+**Config concurrency:**
+- The presentation layer guards all `config.Config` field access with a mutex and serves GETs from a deep snapshot (cloning slice fields), because PATCH handlers mutate while GET handlers read.
 
 ## Important Files
 
@@ -152,7 +157,7 @@ just hooks            # install/update hooks (also automatic via bun install in 
 | `internal/domain/task.go` | `DownloadTask` struct, `Status` type, state machine (`TransitionTo`), `IsTerminal()`, sentinel errors |
 | `internal/domain/repository.go` | `TaskRepository` port interface (Add/GetStatus/GetTask/SetProgress/SetRetries/SetStatus/SetFilename/Pause/Resume/Cancel/Save/Load) |
 | `internal/domain/engine.go` | `DownloadEngine` port interface (Download/SetRateLimit) |
-| `internal/application/service.go` | `DownloadService`: channel loop, retry/backoff state machine, Enqueue/Pause/Resume/Cancel/SetSpeed/Save |
+| `internal/application/service.go` | `DownloadService`: channel loop, retry/backoff state machine, queue dedupe, Enqueue/Pause/Resume/Cancel/SetSpeed/SetRetryPolicy/Save, UUIDv7 IDs |
 | `internal/presentation/server.go` | Chi router, REST handlers, embedded UI, JSON helpers, error mapping |
 | `internal/presentation/web/dist/` | Built Vue bundle (single HTML file) — gitignored build artifact, produced by `just web-build`, embedded via `//go:embed web/dist` |
 | `internal/config/config.go` | Config struct with defaults, `Load()` (JSON+ENV), `Save()` |
@@ -161,7 +166,8 @@ just hooks            # install/update hooks (also automatic via bun install in 
 | `web/src/main.ts` | Vite entry: registers Pinia, mounts the app |
 | `web/src/App.vue` | Root: URL input box, task list, settings; polls `/api/downloads` every 1s |
 | `web/src/stores/downloads.ts` | Pinia store: refresh/addUrls/pause/resume/cancel/setSpeed/saveConfig, toast, `sortedTasks` getter |
-| `web/src/components/*.vue` | `TaskCard`, `SpeedControl`, `SettingsPanel`, `Toast` |
+| `web/src/components/*.vue` | `TaskCard`, `SpeedControl`, `SettingsPanel`, `Toast`, `ThroughputMeter` |
+| `web/src/style.css` | Global CSS: light color scheme, focus-visible outline, reduced-motion override |
 | `web/src/lib/api.ts` | wretch API client with error mapping + `setFetchImpl` test seam |
 | `web/src/types.ts` | TypeScript types: `DownloadTask`, `Config`, `AddResult` |
 | `web/vite.config.ts` | Vite + Vue + UnoCSS + single-file plugin; `outDir` → dist; `/api` proxy; vitest config |
@@ -187,6 +193,7 @@ just hooks            # install/update hooks (also automatic via bun install in 
 - **Go version:** 1.27.1 (required)
 - **Go dependencies:**
   - `github.com/go-chi/chi/v5` — HTTP router + middleware
+  - `github.com/google/uuid` — UUIDv7 task IDs
   - `github.com/stretchr/testify` — testing assertions
   - `golang.org/x/time` — rate limiting
   - `go.yaml.in/yaml/v3` — indirect

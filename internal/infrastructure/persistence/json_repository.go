@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -192,9 +193,11 @@ func (r *JSONRepository) Cancel(id string) error {
 
 // Save persists the task list to <dataDir>/state/state.json. Completed tasks
 // are omitted; live progress and derived metrics are dropped via persistedTask.
+// The write is atomic (temp file + rename) so a crash mid-write cannot corrupt
+// the state file, and the disk I/O happens outside the repository lock so it
+// never blocks the API read path.
 func (r *JSONRepository) Save() error {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	sf := stateFile{
 		Queue: make([]*persistedTask, 0, len(r.order)),
 	}
@@ -207,21 +210,26 @@ func (r *JSONRepository) Save() error {
 		}
 	}
 	data, err := json.MarshalIndent(sf, "", "  ")
+	r.mu.RUnlock()
 	if err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Join(r.dataDir, "state"), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(r.dataDir, "state", "state.json"), data, 0o644)
+	return writeFileAtomic(filepath.Join(r.dataDir, "state", "state.json"), data, 0o644)
 }
 
 // Load restores the task list from <dataDir>/state/state.json. A missing file
-// is a no-op (returns nil). Unknown fields in older files are ignored.
+// is a no-op (returns nil). Unknown fields in older files are ignored. A
+// corrupt file is moved aside to state.json.corrupt — so the next Save cannot
+// overwrite the only copy — and the error is returned; the repository starts
+// empty either way.
 func (r *JSONRepository) Load() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	data, err := os.ReadFile(filepath.Join(r.dataDir, "state", "state.json"))
+	path := filepath.Join(r.dataDir, "state", "state.json")
+	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -230,7 +238,9 @@ func (r *JSONRepository) Load() error {
 	}
 	var sf stateFile
 	if err := json.Unmarshal(data, &sf); err != nil {
-		return err
+		r.tasks = make(map[string]*domain.DownloadTask)
+		r.order = r.order[:0]
+		return quarantine(path, err)
 	}
 	r.tasks = make(map[string]*domain.DownloadTask)
 	r.order = r.order[:0]
@@ -251,6 +261,39 @@ func (r *JSONRepository) Load() error {
 		r.order = append(r.order, pt.ID)
 	}
 	return nil
+}
+
+// quarantine moves a corrupt file aside so the recovery data survives the next
+// Save, and wraps the original parse error with what happened to the file.
+func quarantine(path string, err error) error {
+	backup := path + ".corrupt"
+	if rerr := os.Rename(path, backup); rerr != nil {
+		return fmt.Errorf("state file is corrupt and could not be moved to %s: %w", backup, err)
+	}
+	return fmt.Errorf("state file is corrupt, moved to %s: %w", backup, err)
+}
+
+// writeFileAtomic writes data via a temp file in the same directory and renames
+// it into place, so readers never observe a partial write.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }() // no-op once the rename succeeded
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // copyTask returns a value copy of a task so callers cannot mutate stored state.

@@ -25,17 +25,15 @@ function mockConfigPatches() {
 }
 
 describe('SpeedControl', () => {
-  it('select offers Unlimited and the configured presets', () => {
+  it('offers a No limit chip and the configured presets', () => {
     // arrange
     renderWithConfig({ speed_presets: [3, 5, 8] })
-    const select = screen.getByRole('combobox')
-    const labels = Array.from(select.querySelectorAll('option')).map((o) => o.textContent)
 
     // assert
-    expect(labels).toContain('Unlimited')
-    expect(labels).toContain('3 MB/s')
-    expect(labels).toContain('5 MB/s')
-    expect(labels).toContain('8 MB/s')
+    expect(screen.getByRole('button', { name: 'No limit' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '3' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '5' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '8' })).toBeInTheDocument()
   })
 
   it('clicking a preset chip issues PATCH /api/config with { speed_limit_mbps }', async () => {
@@ -59,14 +57,37 @@ describe('SpeedControl', () => {
     })
   })
 
+  it('clicking No limit issues PATCH /api/config with -1', async () => {
+    // arrange
+    const user = userEvent.setup()
+    const fn = mockConfigPatches()
+    renderWithConfig({ speed_presets: [3, 5, 8], speed_limit_mbps: 5 })
+
+    // act
+    await user.click(screen.getByRole('button', { name: 'No limit' }))
+
+    // assert
+    await vi.waitFor(() => {
+      expect(fn).toHaveBeenCalledWith(
+        '/api/config',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ speed_limit_mbps: -1 }),
+        }),
+      )
+    })
+  })
+
   it('custom input + Apply sends the typed value', async () => {
     // arrange
     const user = userEvent.setup()
     const fn = mockConfigPatches()
     renderWithConfig({ speed_presets: [3, 5, 8] })
 
-    // act
-    await user.type(screen.getByPlaceholderText('custom'), '7.5')
+    // act: the free-form input is hidden behind the Custom… chip
+    expect(screen.queryByPlaceholderText('custom MB/s')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Custom…' }))
+    await user.type(screen.getByPlaceholderText('custom MB/s'), '7.5')
     await user.click(screen.getByRole('button', { name: 'Apply' }))
 
     // assert
@@ -79,5 +100,36 @@ describe('SpeedControl', () => {
         }),
       )
     })
+  })
+
+  it('Enter in the custom input sends the typed value', async () => {
+    // arrange
+    const user = userEvent.setup()
+    const fn = mockConfigPatches()
+    renderWithConfig({ speed_presets: [3, 5, 8] })
+
+    // act
+    await user.click(screen.getByRole('button', { name: 'Custom…' }))
+    await user.type(screen.getByPlaceholderText('custom MB/s'), '7.5{Enter}')
+
+    // assert
+    await vi.waitFor(() => {
+      expect(fn).toHaveBeenCalledWith(
+        '/api/config',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({ speed_limit_mbps: 7.5 }),
+        }),
+      )
+    })
+  })
+
+  it('marks the active limit with aria-pressed', () => {
+    // arrange
+    renderWithConfig({ speed_presets: [3, 5, 8], speed_limit_mbps: 5 })
+
+    // assert
+    expect(screen.getByRole('button', { name: '5' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: '3' })).toHaveAttribute('aria-pressed', 'false')
   })
 })

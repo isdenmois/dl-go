@@ -25,6 +25,7 @@
     "@testing-library/user-event": "^14.6.0",
     "@testing-library/vue": "^8.1.0",
     "@types/node": "^22.0.0",
+    "@unocss/reset": "^66.0.0",
     "@unocss/vite": "^66.0.0",
     "@vitejs/plugin-vue": "^6.0.0",
     "@vue/test-utils": "^2.4.0",

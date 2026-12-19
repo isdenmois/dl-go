@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -29,15 +30,19 @@ func Default() *Config {
 }
 
 // Load reads configuration from ENV and JSON file.
-// ENV variables override JSON values.
+// ENV variables override JSON values. A corrupt config.json is moved aside to
+// config.json.corrupt (so recovery data survives) and defaults are returned
+// along with the error, letting the server start instead of refusing to.
 func Load(dataDir string) (*Config, error) {
 	cfg := Default()
+	var loadErr error
 
 	// Load from JSON file if exists
 	configPath := filepath.Join(dataDir, "config.json")
 	if data, err := os.ReadFile(configPath); err == nil {
 		if err := json.Unmarshal(data, cfg); err != nil {
-			return nil, err
+			loadErr = quarantine(configPath, err)
+			cfg = Default() // a partial unmarshal may have touched fields; reset
 		}
 	}
 
@@ -49,15 +54,43 @@ func Load(dataDir string) (*Config, error) {
 		cfg.Port = v
 	}
 
-	return cfg, nil
+	return cfg, loadErr
 }
 
-// Save writes configuration to JSON file
+// Save writes configuration to JSON file atomically (temp file + rename), so a
+// crash mid-write cannot corrupt the config.
 func (c *Config) Save(dataDir string) error {
 	configPath := filepath.Join(dataDir, "config.json")
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(configPath, data, 0644)
+	tmp, err := os.CreateTemp(dataDir, "config.json.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }() // no-op once the rename succeeded
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, configPath)
+}
+
+// quarantine moves a corrupt file aside so a later Save cannot overwrite the
+// only copy of the user's data, and wraps the original parse error.
+func quarantine(path string, err error) error {
+	backup := path + ".corrupt"
+	if rerr := os.Rename(path, backup); rerr != nil {
+		return fmt.Errorf("config file is corrupt and could not be moved to %s: %w", backup, err)
+	}
+	return fmt.Errorf("config file is corrupt, moved to %s: %w", backup, err)
 }

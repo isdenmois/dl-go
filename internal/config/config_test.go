@@ -76,18 +76,44 @@ func TestLoad_ENVOverrides_JSON(t *testing.T) {
 	assert.Equal(t, dataDirOverride, cfg.DataDir)
 }
 
-// TestLoad_InvalidJSON_ReturnsError verifies malformed JSON surfaces an error.
-func TestLoad_InvalidJSON_ReturnsError(t *testing.T) {
+// TestLoad_InvalidJSON_QuarantinesAndUsesDefaults verifies a corrupt config
+// file is moved to config.json.corrupt (so recovery data survives) and
+// defaults — still subject to ENV overrides — are returned with the error,
+// letting the server start instead of refusing to.
+func TestLoad_InvalidJSON_QuarantinesAndUsesDefaults(t *testing.T) {
 	// arrange
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte("not json{"), 0644))
+	t.Setenv("PORT", "1234")
 
 	// act
 	cfg, err := Load(dir)
 
 	// assert
 	require.Error(t, err)
-	assert.Nil(t, cfg)
+	require.NotNil(t, cfg) // defaults, never nil
+	assert.Equal(t, "1234", cfg.Port)
+	assert.Equal(t, 10.0, cfg.SpeedLimitMBPS)
+
+	// corrupt file preserved for recovery; original path is free for a fresh save
+	backup, readErr := os.ReadFile(filepath.Join(dir, "config.json.corrupt"))
+	require.NoError(t, readErr)
+	assert.Equal(t, "not json{", string(backup))
+	_, statErr := os.Stat(filepath.Join(dir, "config.json"))
+	assert.True(t, os.IsNotExist(statErr))
+}
+
+// TestSave_AtomicNoTempLeftovers verifies Save leaves no temp files behind.
+func TestSave_AtomicNoTempLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default()
+	require.NoError(t, cfg.Save(dir))
+	require.NoError(t, cfg.Save(dir)) // overwrite in place
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "config.json", entries[0].Name())
 }
 
 // TestSaveAndLoad_RoundTrip verifies Save writes parseable JSON and Load reads it back.

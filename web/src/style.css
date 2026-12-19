@@ -1,0 +1,39 @@
+/* Global polish that utility classes should not repeat: color scheme,
+   focus treatment, and the reduced-motion guarantee. */
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  /* Same slate tone as the theme's bg color: paints overscroll and any area
+     the app shell does not cover. */
+  background-color: #0d151d;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: rgb(56 182 201 / 0.3);
+}
+
+:focus-visible {
+  outline: 2px solid #38b6c9;
+  outline-offset: 2px;
+}
+
+/* The meter, progress bars and toasts are decoration-free instruments, but
+   respect users who ask for less motion anyway. The blanket !important is
+   deliberate: it must outrank whichever utility animation a component uses. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must beat utility classes */
+    animation-duration: 0.01ms !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must beat utility classes */
+    animation-iteration-count: 1 !important;
+    /* biome-ignore lint/complexity/noImportantStyles: reduced-motion override must beat utility classes */
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -11,6 +11,8 @@ const STATUS_ORDER: Record<string, number> = {
 }
 const ACTIVE = new Set(['downloading', 'pending', 'failed'])
 
+export type ToastTone = 'info' | 'ok' | 'err'
+
 export const useDownloadsStore = defineStore('downloads', {
   state: () => ({
     tasks: [] as DownloadTask[],
@@ -21,6 +23,7 @@ export const useDownloadsStore = defineStore('downloads', {
       speed_presets: [3, 5, 8, 10],
     } as Config,
     toast: '',
+    toastTone: 'info' as ToastTone,
     toastTimer: undefined as number | undefined,
     pollTimer: undefined as number | undefined,
   }),
@@ -41,8 +44,9 @@ export const useDownloadsStore = defineStore('downloads', {
         this.pollTimer = undefined
       }
     },
-    showToast(msg: string) {
+    showToast(msg: string, tone: ToastTone = 'info') {
       this.toast = msg
+      this.toastTone = tone
       if (this.toastTimer) window.clearTimeout(this.toastTimer)
       this.toastTimer = window.setTimeout(() => {
         this.toast = ''
@@ -69,11 +73,11 @@ export const useDownloadsStore = defineStore('downloads', {
     async addUrls(urls: string[]) {
       try {
         const res = await apiPost<AddResult>('/api/downloads', { urls })
-        if (res.added.length) this.showToast(`Added ${res.added.length} download(s)`)
-        if (res.errors.length) this.showToast(res.errors.join('; '))
+        if (res.added.length) this.showToast(`Added ${res.added.length} download(s)`, 'ok')
+        if (res.errors.length) this.showToast(res.errors.join('; '), 'err')
         await this.refresh()
       } catch (e) {
-        this.showToast(`Add failed: ${(e as Error).message}`)
+        this.showToast(`Add failed: ${(e as Error).message}`, 'err')
       }
     },
     async pause(id: string) {
@@ -81,7 +85,7 @@ export const useDownloadsStore = defineStore('downloads', {
         await apiPost(`/api/downloads/${encodeURIComponent(id)}/pause`)
         await this.refresh()
       } catch (e) {
-        this.showToast(`Pause failed: ${(e as Error).message}`)
+        this.showToast(`Pause failed: ${(e as Error).message}`, 'err')
       }
     },
     async resume(id: string) {
@@ -89,7 +93,7 @@ export const useDownloadsStore = defineStore('downloads', {
         await apiPost(`/api/downloads/${encodeURIComponent(id)}/resume`)
         await this.refresh()
       } catch (e) {
-        this.showToast(`Resume failed: ${(e as Error).message}`)
+        this.showToast(`Resume failed: ${(e as Error).message}`, 'err')
       }
     },
     async cancel(id: string) {
@@ -97,17 +101,17 @@ export const useDownloadsStore = defineStore('downloads', {
         await apiDel(`/api/downloads/${encodeURIComponent(id)}`)
         await this.refresh()
       } catch (e) {
-        this.showToast(`Cancel failed: ${(e as Error).message}`)
+        this.showToast(`Cancel failed: ${(e as Error).message}`, 'err')
       }
     },
     async setSpeed(mbps: number) {
       try {
         await apiPatch('/api/config', { speed_limit_mbps: mbps })
-        this.showToast(`Speed limit: ${mbps} MB/s`)
+        this.showToast(`Speed limit: ${mbps} MB/s`, 'ok')
         await this.refresh()
         await this.refreshConfig()
       } catch (e) {
-        this.showToast(`Failed: ${(e as Error).message}`)
+        this.showToast(`Failed: ${(e as Error).message}`, 'err')
       }
     },
     async saveConfig(maxRetries: number, retryBaseDelayMs: number) {
@@ -116,11 +120,11 @@ export const useDownloadsStore = defineStore('downloads', {
           max_retries: maxRetries,
           retry_base_delay_ms: retryBaseDelayMs,
         })
-        this.showToast('Config saved')
+        this.showToast('Config saved', 'ok')
         await this.refresh()
         await this.refreshConfig()
       } catch (e) {
-        this.showToast(`Save failed: ${(e as Error).message}`)
+        this.showToast(`Save failed: ${(e as Error).message}`, 'err')
       }
     },
   },

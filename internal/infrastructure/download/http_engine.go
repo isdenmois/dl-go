@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -23,14 +24,17 @@ import (
 
 const (
 	chunkSize       = 16 * 1024
-	defaultBytesSec = 10 * 1024 * 1024 // 10 MB/s fallback before config is applied
+	defaultBytesSec = 10 * 1024 * 1024 // 10 MB/s throttle applied before config is loaded
 	progressEvery   = 500 * time.Millisecond
 )
 
 // HTTPEngine performs one HTTP download of a task to <dataDir>/<filename>.
 type HTTPEngine struct {
 	dataDir string
-	limiter *rate.Limiter
+	// limiter is the shared throttle, or nil when unlimited. It is swapped
+	// atomically because SetRateLimit runs on an API goroutine while downloads
+	// read it concurrently.
+	limiter atomic.Pointer[rate.Limiter]
 	repo    domain.TaskRepository
 }
 
@@ -38,29 +42,44 @@ type HTTPEngine struct {
 var _ domain.DownloadEngine = (*HTTPEngine)(nil)
 
 // NewHTTPEngine creates an engine rooted at dataDir. It takes the repository so
-// progress updates go through its lock (see the package doc).
+// progress updates go through its lock (see the package doc). It starts with
+// the default throttle until the loaded config is applied via SetRateLimit.
 func NewHTTPEngine(dataDir string, repo domain.TaskRepository) *HTTPEngine {
-	return &HTTPEngine{
+	e := &HTTPEngine{
 		dataDir: dataDir,
 		repo:    repo,
-		limiter: rate.NewLimiter(rate.Every(time.Second/time.Duration(defaultBytesSec)), defaultBytesSec),
 	}
+	e.limiter.Store(newLimiter(defaultBytesSec))
+	return e
 }
 
-// SetRateLimit recreates the throttle. bytesPerSec <= 0 falls back to 10 MB/s.
+// SetRateLimit recreates the throttle. bytesPerSec <= 0 means unlimited: the
+// limiter is dropped and transfers run unthrottled.
 func (e *HTTPEngine) SetRateLimit(bytesPerSec int64) {
 	if bytesPerSec <= 0 {
-		bytesPerSec = defaultBytesSec
+		e.limiter.Store(nil)
+		return
 	}
-	e.limiter = rate.NewLimiter(rate.Every(time.Second/time.Duration(bytesPerSec)), int(bytesPerSec))
+	e.limiter.Store(newLimiter(bytesPerSec))
+}
+
+// newLimiter builds a token bucket refilling at bytesPerSec with one second of
+// burst capacity.
+func newLimiter(bytesPerSec int64) *rate.Limiter {
+	return rate.NewLimiter(rate.Every(time.Second/time.Duration(bytesPerSec)), int(bytesPerSec))
 }
 
 // Download performs one transfer of task.URL to task.Filename with Range resume.
 // It does not retry; the application service owns the retry/backoff state
 // machine. It returns nil on success or a wrapped error on failure. Context
 // cancellation surfaces as a normal returned error; the service maps it to
-// "paused" by checking taskCtx.Err() itself.
+// "paused" by checking taskCtx.Err() itself. An already-cancelled context is
+// rejected up front so no file is created and no connection is opened.
 func (e *HTTPEngine) Download(ctx context.Context, task *domain.DownloadTask) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
 	filename := resolveFilename(task.URL)
 	e.repo.SetFilename(task.ID, filename)
 	filePath := filepath.Join(e.dataDir, filename)
@@ -151,11 +170,15 @@ func (e *HTTPEngine) Download(ctx context.Context, task *domain.DownloadTask) er
 		if ctx.Err() != nil {
 			return context.Canceled
 		}
-		if werr := e.limiter.WaitN(ctx, len(buf)); werr != nil {
-			if ctx.Err() != nil {
-				return context.Canceled
+		// Reload each iteration so a mid-transfer SetRateLimit applies promptly;
+		// nil means unlimited.
+		if lim := e.limiter.Load(); lim != nil {
+			if werr := lim.WaitN(ctx, len(buf)); werr != nil {
+				if ctx.Err() != nil {
+					return context.Canceled
+				}
+				return fmt.Errorf("rate limit: %w", werr)
 			}
-			return fmt.Errorf("rate limit: %w", werr)
 		}
 
 		n, rerr := io.ReadFull(resp.Body, buf)

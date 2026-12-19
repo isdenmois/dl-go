@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -206,11 +207,67 @@ func TestDownload_Resume_NoRangeSupport(t *testing.T) {
 	assert.Equal(t, body, data)
 }
 
-func TestSetRateLimit_RecreatesLimiter(t *testing.T) {
+func TestSetRateLimit(t *testing.T) {
 	engine := NewHTTPEngine(t.TempDir(), persistence.NewJSONRepository(t.TempDir()))
-	engine.SetRateLimit(0) // falls back to default, must not panic
+	assert.NotNil(t, engine.limiter.Load()) // default throttle at startup
+	engine.SetRateLimit(0)                  // non-positive means unlimited
+	assert.Nil(t, engine.limiter.Load())
+	engine.SetRateLimit(-1)
+	assert.Nil(t, engine.limiter.Load())
 	engine.SetRateLimit(5 * 1024 * 1024)
-	assert.NotNil(t, engine.limiter)
+	assert.NotNil(t, engine.limiter.Load())
+}
+
+// TestSetRateLimit_ConcurrentWithDownload is a regression test for a data race
+// between SetRateLimit (an API goroutine) and the download loop reading the
+// limiter. Run under -race.
+func TestSetRateLimit_ConcurrentWithDownload(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, 4096))
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	repo := seedRepo(t, dir, "t1", server.URL+"/file.bin")
+	engine := NewHTTPEngine(dir, repo)
+	task := &domain.DownloadTask{ID: "t1", URL: server.URL + "/file.bin"}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			engine.SetRateLimit(int64(1024 * 1024))
+			engine.SetRateLimit(0) // toggle unlimited
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			assert.NoError(t, engine.Download(context.Background(), task))
+			os.Remove(filepath.Join(dir, "file.bin"))
+		}
+	}()
+	wg.Wait()
+}
+
+// TestDownload_CancelledContext_CreatesNoFile verifies an already-cancelled
+// context is rejected before any file or connection is created.
+func TestDownload_CancelledContext_CreatesNoFile(t *testing.T) {
+	dir := t.TempDir()
+	repo := seedRepo(t, dir, "t1", "https://example.com/file.bin")
+	engine := NewHTTPEngine(dir, repo)
+	task := &domain.DownloadTask{ID: "t1", URL: "https://example.com/file.bin"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := engine.Download(ctx, task)
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, statErr := os.Stat(filepath.Join(dir, "file.bin"))
+	assert.True(t, os.IsNotExist(statErr))
 }
 
 func TestDownload_ContextCancel_ReturnsError(t *testing.T) {

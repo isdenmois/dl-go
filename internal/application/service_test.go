@@ -3,6 +3,8 @@ package application
 import (
 	"context"
 	"errors"
+	"regexp"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -162,6 +164,20 @@ func (e *fakeEngine) SetRateLimit(bytesPerSec int64) {
 	e.rateLimit = bytesPerSec
 }
 
+// attempts returns how many Download calls the engine has served.
+func (e *fakeEngine) attempts() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
+}
+
+// limit returns the last rate limit the engine was given.
+func (e *fakeEngine) limit() int64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.rateLimit
+}
+
 func findStatus(svc *DownloadService, url string) (string, domain.Status) {
 	for _, ts := range svc.Status() {
 		if ts.URL == url {
@@ -219,16 +235,152 @@ func TestCancel_NotFound_ReturnsError(t *testing.T) {
 	require.ErrorIs(t, svc.Cancel("nope"), domain.ErrNotFound)
 }
 
-// TestSetSpeed_ClampsAndRecordsRateLimit verifies clamping and throttle application.
+// TestSetSpeed_ClampsAndRecordsRateLimit verifies normalization (non-positive
+// means unlimited, high values clamp) and throttle application.
 func TestSetSpeed_ClampsAndRecordsRateLimit(t *testing.T) {
 	eng := &fakeEngine{}
 	svc := NewDownloadService(newFakeRepo(), eng, 2, time.Millisecond)
-	svc.SetSpeed(5)
-	assert.Equal(t, int64(5*1024*1024), eng.rateLimit)
-	svc.SetSpeed(5000) // clamps to 1000
-	assert.Equal(t, int64(1000*1024*1024), eng.rateLimit)
-	svc.SetSpeed(-3) // clamps to 0
-	assert.Equal(t, int64(0), eng.rateLimit)
+	assert.Equal(t, 5.0, svc.SetSpeed(5))
+	assert.Equal(t, int64(5*1024*1024), eng.limit())
+	assert.Equal(t, 1000.0, svc.SetSpeed(5000)) // clamps to max
+	assert.Equal(t, int64(1000*1024*1024), eng.limit())
+	assert.Equal(t, UnlimitedSpeedMBPS, svc.SetSpeed(-3)) // unlimited sentinel
+	assert.LessOrEqual(t, eng.limit(), int64(0))
+	assert.Equal(t, UnlimitedSpeedMBPS, svc.SetSpeed(0)) // 0 means unlimited too
+	assert.LessOrEqual(t, eng.limit(), int64(0))
+}
+
+// TestSetRetryPolicy_AppliesToNewTasks verifies a runtime retry policy change
+// is picked up by tasks the loop starts afterwards.
+func TestSetRetryPolicy_AppliesToNewTasks(t *testing.T) {
+	eng := &fakeEngine{fn: func(ctx context.Context, call int, task *domain.DownloadTask) error {
+		return errors.New("boom")
+	}}
+	svc := NewDownloadService(newFakeRepo(), eng, 2, time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go svc.Run(ctx)
+
+	svc.SetRetryPolicy(0, 0) // no retries: exactly one attempt
+	require.NoError(t, svc.Enqueue(ctx, "https://example.com/a"))
+	require.Eventually(t, func() bool {
+		_, status := findStatus(svc, "https://example.com/a")
+		return status == domain.StatusFailed
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Equal(t, 1, eng.attempts())
+}
+
+// TestNewID_UUIDv7 verifies generated IDs are UUIDv7: RFC 9562 layout with a
+// version-7 nibble, RFC 4122 variant bits, and a Unix millisecond timestamp in
+// the leading 48 bits.
+func TestNewID_UUIDv7(t *testing.T) {
+	re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+	seen := make(map[string]struct{}, 1000)
+	for i := 0; i < 1000; i++ {
+		id := newID()
+		assert.Regexp(t, re, id)
+		seen[id] = struct{}{}
+
+		// Leading 48 bits: a Unix ms timestamp close to now (hex digits before
+		// the first hyphen plus the 4 after it).
+		ts, err := strconv.ParseInt(id[:8]+id[9:13], 16, 64)
+		require.NoError(t, err)
+		assert.WithinDuration(t, time.Now(), time.UnixMilli(ts), 5*time.Second)
+	}
+	assert.Len(t, seen, 1000) // no collisions
+}
+
+// TestQueue_DedupeByTaskID verifies a task pushed twice — the startup restore
+// and Enqueue racing on the same task — is only queued once.
+func TestQueue_DedupeByTaskID(t *testing.T) {
+	svc := NewDownloadService(newFakeRepo(), &fakeEngine{}, 2, time.Millisecond)
+	task := &domain.DownloadTask{ID: "x", URL: "https://example.com/a", Status: domain.StatusPending}
+	assert.True(t, svc.queue(task))
+	assert.False(t, svc.queue(task)) // duplicate push dropped
+	assert.Len(t, svc.ch, 1)
+	svc.unqueue(task.ID)
+	assert.True(t, svc.queue(task)) // re-queueable after removal
+}
+
+// TestRun_CancelQueuedTask_NotDownloaded verifies cancelling a task that is
+// still queued prevents it from being downloaded later (regression: the loop
+// used to download cancelled tasks, leaving orphan files on disk).
+func TestRun_CancelQueuedTask_NotDownloaded(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	downloaded := map[string]int{}
+	eng := &fakeEngine{fn: func(ctx context.Context, call int, task *domain.DownloadTask) error {
+		if task.URL == "https://example.com/block" {
+			<-release // hold the loop on the first task
+		} else {
+			mu.Lock()
+			downloaded[task.URL]++
+			mu.Unlock()
+		}
+		return nil
+	}}
+	svc := NewDownloadService(newFakeRepo(), eng, 2, time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go svc.Run(ctx)
+
+	require.NoError(t, svc.Enqueue(ctx, "https://example.com/block"))
+	require.NoError(t, svc.Enqueue(ctx, "https://example.com/second"))
+	require.Eventually(t, func() bool {
+		_, status := findStatus(svc, "https://example.com/block")
+		return status == domain.StatusDownloading
+	}, 2*time.Second, 5*time.Millisecond)
+
+	id2, _ := findStatus(svc, "https://example.com/second")
+	require.NoError(t, svc.Cancel(id2))
+	close(release)
+
+	require.Eventually(t, func() bool {
+		_, status := findStatus(svc, "https://example.com/block")
+		return status == domain.StatusCompleted
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Never(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return downloaded["https://example.com/second"] > 0
+	}, 200*time.Millisecond, 20*time.Millisecond)
+}
+
+// TestRun_ResumeRacesPauseShutdown verifies a Resume racing the winding-down
+// of a paused iteration still ends up downloading the task (regression: the
+// queue dedupe could drop the resume push and the shutdown handler could
+// clobber the pending status).
+func TestRun_ResumeRacesPauseShutdown(t *testing.T) {
+	entered := make(chan struct{})
+	var once sync.Once
+	eng := &fakeEngine{fn: func(ctx context.Context, call int, task *domain.DownloadTask) error {
+		if call == 1 {
+			once.Do(func() { close(entered) })
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(2 * time.Second):
+				return errors.New("engine timed out waiting for cancellation")
+			}
+		}
+		return nil
+	}}
+	svc := NewDownloadService(newFakeRepo(), eng, 2, time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go svc.Run(ctx)
+
+	require.NoError(t, svc.Enqueue(ctx, "https://example.com/a"))
+	<-entered
+	id, _ := findStatus(svc, "https://example.com/a")
+	require.NoError(t, svc.Pause(id))
+	require.NoError(t, svc.Resume(id)) // races the first iteration's shutdown
+
+	require.Eventually(t, func() bool {
+		_, status := findStatus(svc, "https://example.com/a")
+		return status == domain.StatusCompleted
+	}, 2*time.Second, 5*time.Millisecond)
 }
 
 // TestRun_Completes verifies the loop downloads to completion with a succeeding engine.

@@ -5,16 +5,24 @@ package application
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"dl-go/internal/domain"
 )
 
-// channelCapacity is the bounded size of the in-flight task channel.
-const channelCapacity = 1000
+const (
+	// channelCapacity is the bounded size of the in-flight task channel.
+	channelCapacity = 1000
+	// UnlimitedSpeedMBPS is the sentinel for "no throttle": any non-positive
+	// speed limit normalizes to it and the engine disables rate limiting.
+	UnlimitedSpeedMBPS = -1.0
+	// maxSpeedMBPS is the upper clamp for a speed limit.
+	maxSpeedMBPS = 1000.0
+)
 
 // DownloadService orchestrates downloads through the repository and engine
 // ports. It owns the consume loop, per-task cancellation, and the retry state
@@ -26,9 +34,10 @@ type DownloadService struct {
 	maxRetries int
 	retryBase  time.Duration
 
-	ch   chan *domain.DownloadTask
-	mu   sync.Mutex
-	ctxs map[string]context.CancelFunc
+	ch     chan *domain.DownloadTask
+	mu     sync.Mutex
+	ctxs   map[string]context.CancelFunc
+	queued map[string]struct{} // task IDs sitting in the channel or being processed
 }
 
 // NewDownloadService builds a service. retryBase is the base backoff delay; the
@@ -41,6 +50,7 @@ func NewDownloadService(repo domain.TaskRepository, engine domain.DownloadEngine
 		retryBase:  retryBase,
 		ch:         make(chan *domain.DownloadTask, channelCapacity),
 		ctxs:       make(map[string]context.CancelFunc),
+		queued:     make(map[string]struct{}),
 	}
 }
 
@@ -50,10 +60,11 @@ func (s *DownloadService) Run(ctx context.Context) {
 	// Restore tasks active at startup (pending, downloading, paused) so a restart
 	// resumes them from their partial files via HTTP Range instead of leaving them
 	// paused until a user clicks Resume. Completed and failed tasks are terminal
-	// and left untouched.
+	// and left untouched. queue() dedupes against a concurrent Enqueue that adds
+	// the same task, so it is never processed twice.
 	for _, t := range s.repo.GetStatus() {
 		if !t.IsTerminal() {
-			s.push(t)
+			s.queue(t)
 		}
 	}
 	for {
@@ -76,16 +87,26 @@ func (s *DownloadService) Enqueue(ctx context.Context, url string) error {
 	if err != nil {
 		return err
 	}
-	task.ID = s.nextID()
+	task.ID = newID()
 	if err := s.repo.Add(task); err != nil {
 		return err // ErrDuplicate
 	}
+
+	s.mu.Lock()
+	if _, dup := s.queued[task.ID]; dup {
+		// The startup restore already queued this task; it will be processed.
+		s.mu.Unlock()
+		return nil
+	}
+	s.queued[task.ID] = struct{}{}
+	s.mu.Unlock()
 
 	select {
 	case s.ch <- task:
 		return nil
 	case <-ctx.Done():
 		// Roll back the just-added task so it is not left pending forever.
+		s.unqueue(task.ID)
 		_ = s.repo.Cancel(task.ID)
 		return ctx.Err()
 	}
@@ -113,9 +134,11 @@ func (s *DownloadService) Resume(id string) error {
 		return err
 	}
 	// The engine and loop address the task by ID, so a copy carrying the same
-	// ID and URL is a valid handle to push.
+	// ID and URL is a valid handle to push. If the previous iteration is still
+	// winding down, the queue dedupe may drop this push; the winding-down
+	// iteration re-queues the task on exit while it is pending.
 	if task := s.repo.GetTask(id); task != nil {
-		s.push(task)
+		s.queue(task)
 	}
 	return nil
 }
@@ -126,15 +149,40 @@ func (s *DownloadService) Cancel(id string) error {
 	return s.repo.Cancel(id)
 }
 
-// SetSpeed clamps mbps to [0,1000] and applies it to the engine throttle.
-func (s *DownloadService) SetSpeed(mbps float64) {
-	if mbps < 0 {
-		mbps = 0
-	}
-	if mbps > 1000 {
-		mbps = 1000
+// SetSpeed applies mbps to the engine throttle and returns the effective limit:
+// non-positive values mean unlimited (normalized to UnlimitedSpeedMBPS) and
+// values above maxSpeedMBPS are clamped.
+func (s *DownloadService) SetSpeed(mbps float64) float64 {
+	if mbps <= 0 {
+		mbps = UnlimitedSpeedMBPS
+	} else if mbps > maxSpeedMBPS {
+		mbps = maxSpeedMBPS
 	}
 	s.engine.SetRateLimit(int64(mbps * 1024 * 1024))
+	return mbps
+}
+
+// SetRetryPolicy updates the retry policy (negatives clamp to zero). Changes
+// apply to tasks the loop starts from now on; an in-flight retry sequence
+// keeps the policy it snapshotted.
+func (s *DownloadService) SetRetryPolicy(maxRetries int, retryBase time.Duration) {
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	if retryBase < 0 {
+		retryBase = 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxRetries = maxRetries
+	s.retryBase = retryBase
+}
+
+// retryPolicy returns the current retry settings.
+func (s *DownloadService) retryPolicy() (int, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxRetries, s.retryBase
 }
 
 // Save persists the task list.
@@ -150,28 +198,39 @@ func (s *DownloadService) loop(ctx context.Context, task *domain.DownloadTask) {
 	defer func() {
 		cancel()
 		s.deleteCancel(task.ID)
+		s.unqueue(task.ID)
+		// A Resume that landed while this iteration was winding down may have
+		// been dropped by the queue dedupe; re-push the task if it is pending.
+		s.requeueIfPending(task.ID)
 	}()
 
+	// The task may have been cancelled while it sat in the channel; the repo is
+	// the source of truth, so never download a task that no longer exists.
+	if s.repo.GetTask(task.ID) == nil {
+		return
+	}
+
+	maxRetries, retryBase := s.retryPolicy()
 	s.repo.SetStatus(task.ID, domain.StatusDownloading, "")
 
 	var lastErr error
-	for attempt := 0; attempt <= s.maxRetries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
-			delay := s.retryBase * time.Duration(1<<(attempt-1))
+			delay := retryBase * time.Duration(1<<(attempt-1))
 			select {
 			case <-time.After(delay):
 			case <-taskCtx.Done():
-				s.repo.SetStatus(task.ID, domain.StatusPaused, "")
+				s.markPaused(task.ID)
 				return
 			}
 		}
 		if taskCtx.Err() != nil {
-			s.repo.SetStatus(task.ID, domain.StatusPaused, "")
+			s.markPaused(task.ID)
 			return
 		}
 		err := s.engine.Download(taskCtx, task)
 		if taskCtx.Err() != nil {
-			s.repo.SetStatus(task.ID, domain.StatusPaused, "")
+			s.markPaused(task.ID)
 			return
 		}
 		if err == nil {
@@ -183,16 +242,49 @@ func (s *DownloadService) loop(ctx context.Context, task *domain.DownloadTask) {
 		s.repo.SetRetries(task.ID, attempt+1)
 	}
 	s.repo.SetStatus(task.ID, domain.StatusFailed,
-		fmt.Sprintf("failed after %d retries: %v", s.maxRetries, lastErr))
+		fmt.Sprintf("failed after %d retries: %v", maxRetries, lastErr))
 }
 
-// push queues a task handle for processing (best-effort; never blocks).
-func (s *DownloadService) push(task *domain.DownloadTask) {
+// markPaused pauses a task only while it is still downloading. If a newer user
+// action (Resume, Cancel) already moved the task elsewhere, the guarded
+// transition fails and the newer state wins instead of being clobbered.
+func (s *DownloadService) markPaused(id string) {
+	_ = s.repo.Pause(id) // ErrInvalidState / ErrNotFound: a newer action won
+}
+
+// queue sends a task handle for processing unless its ID is already queued or
+// being processed. The startup restore and Enqueue can race on the same task;
+// deduping by ID guarantees it is processed exactly once. Returns false when
+// the task was dropped as a duplicate or the channel is full.
+func (s *DownloadService) queue(task *domain.DownloadTask) bool {
+	s.mu.Lock()
+	if _, ok := s.queued[task.ID]; ok {
+		s.mu.Unlock()
+		return false
+	}
+	s.queued[task.ID] = struct{}{}
+	s.mu.Unlock()
+
 	select {
 	case s.ch <- task:
+		return true
 	default:
-		// Channel full (back pressure). The task remains in the repository as
-		// pending and is picked up once space frees.
+		s.unqueue(task.ID)
+		return false
+	}
+}
+
+func (s *DownloadService) unqueue(id string) {
+	s.mu.Lock()
+	delete(s.queued, id)
+	s.mu.Unlock()
+}
+
+// requeueIfPending pushes a fresh copy of the task when it is still pending —
+// e.g. a Resume that raced the winding-down of the previous iteration.
+func (s *DownloadService) requeueIfPending(id string) {
+	if t := s.repo.GetTask(id); t != nil && t.Status == domain.StatusPending {
+		s.queue(t)
 	}
 }
 
@@ -217,20 +309,15 @@ func (s *DownloadService) cancelTask(id string) {
 	}
 }
 
-// nextID generates a short, collision-checked ID against the current queue.
-func (s *DownloadService) nextID() string {
-	used := make(map[string]struct{}, len(s.repo.GetStatus()))
-	for _, t := range s.repo.GetStatus() {
-		used[t.ID] = struct{}{}
+// newID returns a UUIDv7 (RFC 9562) task ID: the leading 48 bits are a Unix
+// millisecond timestamp, so IDs sort by creation time, and the remaining bits
+// are random (collisions are negligible in practice).
+func newID() string {
+	id, err := uuid.NewV7()
+	if err != nil {
+		// Randomness failure is effectively impossible; fall back to a v4
+		// random UUID, which is still unique.
+		return uuid.NewString()
 	}
-	for i := 0; ; i++ {
-		var buf [6]byte
-		if _, err := rand.Read(buf[:]); err != nil {
-			return fmt.Sprintf("%012x", uint64(i))
-		}
-		id := fmt.Sprintf("%x%04x", buf, uint16(i))
-		if _, ok := used[id]; !ok {
-			return id
-		}
-	}
+	return id.String()
 }

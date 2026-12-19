@@ -97,19 +97,77 @@ describe('TaskCard', () => {
     expect(screen.getByText('http://example.com/file.bin')).toBeInTheDocument()
   })
 
-  it('renders a progress bar only when total_size > 0', () => {
+  it('renders a progress bar when total_size > 0', () => {
     // arrange
-    const { unmount } = renderCard(makeTask({ total_size: 1000, size: 500 }))
+    renderCard(makeTask({ total_size: 1000, size: 500 }))
 
     // assert
     expect(screen.getByTestId('progress')).toBeInTheDocument()
-    unmount()
+  })
 
+  it('renders an indeterminate progress bar while downloading with unknown size', () => {
     // arrange
-    renderCard(makeTask({ total_size: 0, size: 0 }))
+    renderCard(makeTask({ status: 'downloading', total_size: 0, size: 0 }))
+
+    // assert
+    expect(screen.getByTestId('progress')).toBeInTheDocument()
+  })
+
+  it('hides the progress bar for a non-downloading task with unknown size', () => {
+    // arrange
+    renderCard(makeTask({ status: 'pending', total_size: 0, size: 0 }))
 
     // assert
     expect(screen.queryByTestId('progress')).not.toBeInTheDocument()
+  })
+
+  it('Cancel asks for confirmation before deleting', async () => {
+    // arrange
+    const user = userEvent.setup()
+    const fn = installMockFetch((url, opts) => {
+      if (url === '/api/downloads/t1' && opts?.method === 'DELETE') return jsonRes({})
+      if (url === '/api/downloads') return jsonRes([])
+      if (url === '/api/config') return jsonRes({})
+      return jsonRes({})
+    })
+    renderCard(makeTask({ status: 'downloading' }))
+
+    // act
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+
+    // assert: nothing deleted yet, confirm step shown
+    expect(fn).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Yes, cancel' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Keep' })).toBeInTheDocument()
+
+    // act: back out
+    await user.click(screen.getByRole('button', { name: 'Keep' }))
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+
+    // act: confirm
+    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    await user.click(screen.getByRole('button', { name: 'Yes, cancel' }))
+
+    // assert
+    await vi.waitFor(() => {
+      expect(fn).toHaveBeenCalledWith(
+        '/api/downloads/t1',
+        expect.objectContaining({ method: 'DELETE' }),
+      )
+    })
+  })
+
+  it('Remove on a completed task asks for confirmation', async () => {
+    // arrange
+    const user = userEvent.setup()
+    renderCard(makeTask({ status: 'completed', total_size: 0 }))
+
+    // act
+    await user.click(screen.getByRole('button', { name: 'Remove' }))
+
+    // assert
+    expect(screen.getByRole('button', { name: 'Yes, remove' })).toBeInTheDocument()
+    expect(screen.getByText('Remove from the list and delete the file?')).toBeInTheDocument()
   })
 
   it('shows ETA for a downloading task with speed and known total', () => {
