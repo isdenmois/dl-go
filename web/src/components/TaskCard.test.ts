@@ -2,8 +2,9 @@ import userEvent from '@testing-library/user-event'
 import { render, screen } from '@testing-library/vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { describe, expect, it } from 'vitest'
+import { useDownloadsStore } from '../stores/downloads'
 import { installMockFetch, jsonRes } from '../test/mockFetch'
-import type { DownloadTask } from '../types'
+import type { Config, DownloadTask } from '../types'
 import TaskCard from './TaskCard.vue'
 
 function makeTask(over: Partial<DownloadTask> = {}): DownloadTask {
@@ -20,58 +21,85 @@ function makeTask(over: Partial<DownloadTask> = {}): DownloadTask {
   }
 }
 
-function renderCard(task: DownloadTask) {
+function renderCard(task: DownloadTask, cfg: Partial<Config> = {}) {
   const pinia = createPinia()
   setActivePinia(pinia)
+  const store = useDownloadsStore()
+  Object.assign(store.config, cfg)
   return render(TaskCard, { props: { task }, global: { plugins: [pinia] } })
 }
 
+// Secondary (destructive) actions live behind the overflow menu.
+async function openMenu(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole('button', { name: 'More actions' }))
+}
+
 describe('TaskCard', () => {
-  it('shows Pause and Cancel for a downloading task', () => {
+  it('shows Pause plus a menu for a downloading task', async () => {
     // arrange
+    const user = userEvent.setup()
     renderCard(makeTask({ status: 'downloading' }))
-
-    // assert
     expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
+
+    // act
+    await openMenu(user)
+
+    // assert
+    expect(screen.getByRole('menuitem', { name: 'Cancel' })).toBeInTheDocument()
   })
 
-  it('shows Resume and Cancel for a paused task', () => {
+  it('shows Resume plus a menu for a paused task', async () => {
     // arrange
+    const user = userEvent.setup()
     renderCard(makeTask({ status: 'paused' }))
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument()
+
+    // act
+    await openMenu(user)
 
     // assert
-    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Cancel' })).toBeInTheDocument()
   })
 
-  it('shows Resume and Cancel for a failed task', () => {
+  it('shows Resume plus a menu for a failed task', async () => {
     // arrange
+    const user = userEvent.setup()
     renderCard(makeTask({ status: 'failed' }))
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument()
+
+    // act
+    await openMenu(user)
 
     // assert
-    expect(screen.getByRole('button', { name: 'Resume' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Cancel' })).toBeInTheDocument()
   })
 
-  it('shows only Cancel for a pending task', () => {
+  it('shows only Cancel in the menu for a pending task', async () => {
     // arrange
+    const user = userEvent.setup()
     renderCard(makeTask({ status: 'pending' }))
 
+    // act
+    await openMenu(user)
+
     // assert
-    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Cancel' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Pause' })).not.toBeInTheDocument()
   })
 
-  it('shows only Remove for a completed task', () => {
+  it('shows only Remove in the menu for a completed task', async () => {
     // arrange
+    const user = userEvent.setup()
     renderCard(makeTask({ status: 'completed' }))
 
+    // act
+    await openMenu(user)
+
     // assert
-    expect(screen.getByRole('button', { name: 'Remove' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument()
+    expect(screen.getByRole('menuitem', { name: 'Remove' })).toBeInTheDocument()
+    expect(screen.queryByRole('menuitem', { name: 'Cancel' })).not.toBeInTheDocument()
   })
 
   it('renders the status badge text', () => {
@@ -80,6 +108,31 @@ describe('TaskCard', () => {
 
     // assert
     expect(screen.getByText('failed')).toBeInTheDocument()
+  })
+
+  it('only labels pending tasks as queued', () => {
+    // arrange
+    const { unmount } = renderCard(makeTask({ status: 'paused' }))
+
+    // assert: a paused download is not pretending to be queued
+    expect(screen.queryByText('queued')).not.toBeInTheDocument()
+    unmount()
+
+    // arrange
+    renderCard(makeTask({ status: 'pending' }))
+
+    // assert
+    expect(screen.getByText('queued')).toBeInTheDocument()
+  })
+
+  it('shows where a completed file was saved', () => {
+    // arrange
+    renderCard(makeTask({ status: 'completed', filename: 'file.bin', total_size: 0 }), {
+      data_dir: '/d',
+    })
+
+    // assert
+    expect(screen.getByText('/d/file.bin')).toBeInTheDocument()
   })
 
   it('uses filename as the title when present, else url', () => {
@@ -93,8 +146,8 @@ describe('TaskCard', () => {
     // arrange
     renderCard(makeTask({}))
 
-    // assert
-    expect(screen.getByText('http://example.com/file.bin')).toBeInTheDocument()
+    // assert: the raw URL stays reachable as a link
+    expect(screen.getByRole('link', { name: 'http://example.com/file.bin' })).toBeInTheDocument()
   })
 
   it('renders a progress bar when total_size > 0', () => {
@@ -133,7 +186,8 @@ describe('TaskCard', () => {
     renderCard(makeTask({ status: 'downloading' }))
 
     // act
-    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    await openMenu(user)
+    await user.click(screen.getByRole('menuitem', { name: 'Cancel' }))
 
     // assert: nothing deleted yet, confirm step shown
     expect(fn).not.toHaveBeenCalled()
@@ -142,10 +196,11 @@ describe('TaskCard', () => {
 
     // act: back out
     await user.click(screen.getByRole('button', { name: 'Keep' }))
-    expect(screen.getByRole('button', { name: 'Cancel' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'More actions' })).toBeInTheDocument()
 
     // act: confirm
-    await user.click(screen.getByRole('button', { name: 'Cancel' }))
+    await openMenu(user)
+    await user.click(screen.getByRole('menuitem', { name: 'Cancel' }))
     await user.click(screen.getByRole('button', { name: 'Yes, cancel' }))
 
     // assert
@@ -163,7 +218,8 @@ describe('TaskCard', () => {
     renderCard(makeTask({ status: 'completed', total_size: 0 }))
 
     // act
-    await user.click(screen.getByRole('button', { name: 'Remove' }))
+    await openMenu(user)
+    await user.click(screen.getByRole('menuitem', { name: 'Remove' }))
 
     // assert
     expect(screen.getByRole('button', { name: 'Yes, remove' })).toBeInTheDocument()

@@ -22,6 +22,32 @@ body {
   outline-offset: 2px;
 }
 
+/* Touch devices: keyboard shortcut hints are noise, and every control needs
+   a finger-sized target (44px is the iOS/Android floor). */
+@media (pointer: coarse) {
+  .kbd-hints {
+    display: none;
+  }
+  button,
+  summary,
+  input {
+    min-height: 44px;
+  }
+  /* Links that stay visually one line tall (the source URL under each title)
+     get an invisible hit-area extension downward, into non-interactive space. */
+  .tap-ext {
+    position: relative;
+  }
+  .tap-ext::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: -27px;
+  }
+}
+
 /* The meter, progress bars and toasts are decoration-free instruments, but
    respect users who ask for less motion anyway. The blanket !important is
    deliberate: it must outrank whichever utility animation a component uses. */

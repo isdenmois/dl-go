@@ -24,6 +24,7 @@ export const useDownloadsStore = defineStore('downloads', {
     } as Config,
     toast: '',
     toastTone: 'info' as ToastTone,
+    toastSticky: false,
     toastTimer: undefined as number | undefined,
     pollTimer: undefined as number | undefined,
   }),
@@ -49,13 +50,24 @@ export const useDownloadsStore = defineStore('downloads', {
         this.pollTimer = undefined
       }
     },
-    showToast(msg: string, tone: ToastTone = 'info') {
+    // Sticky toasts (errors that lose information, like rejected URLs) stay
+    // until dismissed; informational ones fade after 2.2s.
+    showToast(msg: string, tone: ToastTone = 'info', sticky = false) {
       this.toast = msg
       this.toastTone = tone
+      this.toastSticky = sticky
       if (this.toastTimer) window.clearTimeout(this.toastTimer)
-      this.toastTimer = window.setTimeout(() => {
-        this.toast = ''
-      }, 2200)
+      if (!sticky) {
+        this.toastTimer = window.setTimeout(() => {
+          this.toast = ''
+        }, 2200)
+      }
+    },
+    hideToast() {
+      if (this.toastTimer) window.clearTimeout(this.toastTimer)
+      this.toastTimer = undefined
+      this.toast = ''
+      this.toastSticky = false
     },
     async refresh() {
       try {
@@ -79,7 +91,9 @@ export const useDownloadsStore = defineStore('downloads', {
       try {
         const res = await apiPost<AddResult>('/api/downloads', { urls })
         if (res.added.length) this.showToast(`Added ${res.added.length} download(s)`, 'ok')
-        if (res.errors.length) this.showToast(res.errors.join('; '), 'err')
+        // Rejected URLs are data the user still needs: keep them on screen
+        // until dismissed instead of fading in 2.2s.
+        if (res.errors.length) this.showToast(res.errors.join('; '), 'err', true)
         await this.refresh()
       } catch (e) {
         this.showToast(`Add failed: ${(e as Error).message}`, 'err')
@@ -109,17 +123,21 @@ export const useDownloadsStore = defineStore('downloads', {
         this.showToast(`Cancel failed: ${(e as Error).message}`, 'err')
       }
     },
-    async setSpeed(mbps: number) {
+    // Returns whether the PATCH landed, so callers can close transient UI
+    // (the speed popover) only on success.
+    async setSpeed(mbps: number): Promise<boolean> {
       try {
         await apiPatch('/api/config', { speed_limit_mbps: mbps })
         this.showToast(`Speed limit: ${mbps} MB/s`, 'ok')
         await this.refresh()
         await this.refreshConfig()
+        return true
       } catch (e) {
         this.showToast(`Failed: ${(e as Error).message}`, 'err')
+        return false
       }
     },
-    async saveConfig(maxRetries: number, retryBaseDelayMs: number) {
+    async saveConfig(maxRetries: number, retryBaseDelayMs: number): Promise<boolean> {
       try {
         await apiPatch('/api/config', {
           max_retries: maxRetries,
@@ -128,9 +146,30 @@ export const useDownloadsStore = defineStore('downloads', {
         this.showToast('Config saved', 'ok')
         await this.refresh()
         await this.refreshConfig()
+        return true
       } catch (e) {
         this.showToast(`Save failed: ${(e as Error).message}`, 'err')
+        return false
       }
+    },
+    // One confirmation for the whole completed backlog instead of one per card.
+    async removeCompleted(): Promise<void> {
+      const ids = this.tasks.filter((t) => t.status === 'completed').map((t) => t.id)
+      if (!ids.length) return
+      const results = await Promise.allSettled(
+        ids.map((id) => apiDel(`/api/downloads/${encodeURIComponent(id)}`)),
+      )
+      const failed = results.filter((r) => r.status === 'rejected').length
+      if (failed) {
+        this.showToast(
+          `Removed ${ids.length - failed} of ${ids.length} completed downloads`,
+          'err',
+          true,
+        )
+      } else {
+        this.showToast(`Removed ${ids.length} completed download${ids.length > 1 ? 's' : ''}`, 'ok')
+      }
+      await this.refresh()
     },
   },
 })

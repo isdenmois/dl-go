@@ -7,6 +7,7 @@ const store = useDownloadsStore()
 const { config } = storeToRefs(store)
 
 const SEGMENTS = 18
+const SEGMENTS_SM = 6
 
 const totalSpeed = computed(() =>
   store.tasks.filter((t) => t.status === 'downloading').reduce((sum, t) => sum + t.speed_mbps, 0),
@@ -29,10 +30,15 @@ const scale = computed(() => {
   return limit > 0 ? limit : Math.max(25, peak.value)
 })
 
-const lit = computed(() => {
+function litFor(count: number) {
   if (totalSpeed.value <= 0) return 0
-  return Math.max(1, Math.min(SEGMENTS, Math.round((totalSpeed.value / scale.value) * SEGMENTS)))
-})
+  return Math.max(1, Math.min(count, Math.round((totalSpeed.value / scale.value) * count)))
+}
+
+const lit = computed(() => litFor(SEGMENTS))
+// The segmented meter is this page's signature; it stays (compact) on narrow
+// screens instead of degrading to a bare number.
+const litSm = computed(() => litFor(SEGMENTS_SM))
 
 const label = computed(() => {
   const limit = config.value.speed_limit_mbps
@@ -43,6 +49,13 @@ const label = computed(() => {
 
 <template>
   <div class="flex items-center gap-2.5" role="img" :aria-label="label" :title="label">
+    <div class="flex items-center gap-[3px] sm:hidden" aria-hidden="true">
+      <span
+        v-for="i in SEGMENTS_SM"
+        :key="i"
+        :class="`h-2.5 w-1 rounded-[2px] transition-colors duration-300 ${i <= litSm ? 'bg-accent' : 'bg-border/80'}`"
+      ></span>
+    </div>
     <div class="hidden items-center gap-[3px] sm:flex" aria-hidden="true">
       <span
         v-for="i in SEGMENTS"

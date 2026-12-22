@@ -15,6 +15,11 @@ function renderWithConfig(cfg: Partial<Config>) {
   return render(SpeedControl, { global: { plugins: [pinia] } })
 }
 
+// The chips live inside the popover behind the header trigger.
+async function openPanel(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole('button', { name: 'Speed limit' }))
+}
+
 function mockConfigPatches() {
   return installMockFetch((url, opts) => {
     if (url === '/api/config' && opts?.method === 'PATCH') return jsonRes({})
@@ -25,9 +30,32 @@ function mockConfigPatches() {
 }
 
 describe('SpeedControl', () => {
-  it('offers a No limit chip and the configured presets', () => {
+  it('trigger shows the current limit', () => {
     // arrange
+    renderWithConfig({ speed_presets: [3, 5, 8], speed_limit_mbps: 5 })
+
+    // assert
+    expect(screen.getByRole('button', { name: 'Speed limit' })).toHaveTextContent('5 MB/s')
+  })
+
+  it('trigger says No limit when unlimited', () => {
+    // arrange
+    renderWithConfig({ speed_presets: [3, 5, 8], speed_limit_mbps: -1 })
+
+    // assert
+    expect(screen.getByRole('button', { name: 'Speed limit' })).toHaveTextContent('No limit')
+  })
+
+  it('offers a No limit chip and the configured presets once open', async () => {
+    // arrange
+    const user = userEvent.setup()
     renderWithConfig({ speed_presets: [3, 5, 8] })
+
+    // assert: chips are hidden until the popover opens
+    expect(screen.queryByRole('button', { name: 'No limit' })).not.toBeInTheDocument()
+
+    // act
+    await openPanel(user)
 
     // assert
     expect(screen.getByRole('button', { name: 'No limit' })).toBeInTheDocument()
@@ -41,6 +69,7 @@ describe('SpeedControl', () => {
     const user = userEvent.setup()
     const fn = mockConfigPatches()
     renderWithConfig({ speed_presets: [3, 5, 8], speed_limit_mbps: 3 })
+    await openPanel(user)
 
     // act
     await user.click(screen.getByRole('button', { name: '5' }))
@@ -62,6 +91,7 @@ describe('SpeedControl', () => {
     const user = userEvent.setup()
     const fn = mockConfigPatches()
     renderWithConfig({ speed_presets: [3, 5, 8], speed_limit_mbps: 5 })
+    await openPanel(user)
 
     // act
     await user.click(screen.getByRole('button', { name: 'No limit' }))
@@ -83,6 +113,7 @@ describe('SpeedControl', () => {
     const user = userEvent.setup()
     const fn = mockConfigPatches()
     renderWithConfig({ speed_presets: [3, 5, 8] })
+    await openPanel(user)
 
     // act: the free-form input is hidden behind the Custom… chip
     expect(screen.queryByPlaceholderText('custom MB/s')).not.toBeInTheDocument()
@@ -107,6 +138,7 @@ describe('SpeedControl', () => {
     const user = userEvent.setup()
     const fn = mockConfigPatches()
     renderWithConfig({ speed_presets: [3, 5, 8] })
+    await openPanel(user)
 
     // act
     await user.click(screen.getByRole('button', { name: 'Custom…' }))
@@ -124,9 +156,11 @@ describe('SpeedControl', () => {
     })
   })
 
-  it('marks the active limit with aria-pressed', () => {
+  it('marks the active limit with aria-pressed', async () => {
     // arrange
+    const user = userEvent.setup()
     renderWithConfig({ speed_presets: [3, 5, 8], speed_limit_mbps: 5 })
+    await openPanel(user)
 
     // assert
     expect(screen.getByRole('button', { name: '5' })).toHaveAttribute('aria-pressed', 'true')

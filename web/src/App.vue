@@ -20,10 +20,10 @@ const urlInputEl = ref<HTMLTextAreaElement | null>(null)
 type Filter = 'all' | 'active' | TaskStatus
 
 const FILTERS: { key: Filter; label: string; match: (s: TaskStatus) => boolean }[] = [
-  { key: 'all', label: 'All', match: () => true },
+  { key: 'all', label: 'all', match: () => true },
   {
     key: 'active',
-    label: 'Active',
+    label: 'active',
     match: (s) => s === 'downloading' || s === 'pending',
   },
   { key: 'downloading', label: 'downloading', match: (s) => s === 'downloading' },
@@ -53,6 +53,22 @@ watch([sortedTasks, filter], () => {
 
 function toggleFilter(key: Filter) {
   filter.value = filter.value === key ? 'all' : key
+}
+
+// --- clearing the completed backlog ---------------------------------------
+
+const clearing = ref(false)
+const completedCount = computed(() => countFor('completed'))
+
+// Any change to the task list (including the removal itself) collapses the
+// confirm step, so a stale "Yes, clear" can never fire against a new state.
+watch(completedCount, () => {
+  clearing.value = false
+})
+
+async function confirmClearCompleted() {
+  clearing.value = false
+  await store.removeCompleted()
 }
 
 function chipClass(active: boolean) {
@@ -121,7 +137,7 @@ onBeforeUnmount(() => {
         </h1>
         <span class="h-4 w-px bg-border" aria-hidden="true"></span>
         <ThroughputMeter />
-        <div class="ml-auto max-sm:w-full">
+        <div class="ml-auto">
           <SpeedControl />
         </div>
       </div>
@@ -141,11 +157,13 @@ onBeforeUnmount(() => {
           placeholder="https://example.com/file.zip — one URL per line"
           autocomplete="off"
           spellcheck="false"
-          class="w-full resize-y rounded-lg border border-border bg-panel2 px-3 py-2.5 font-mono text-[13px] text-text placeholder:text-muted focus:border-accent focus:outline-none"
+          class="w-full resize-y rounded-lg border border-border bg-panel2 px-3 py-2.5 font-mono text-base text-text placeholder:text-muted focus:border-accent focus:outline-none sm:text-[13px]"
           @keydown="onKeydown"
         ></textarea>
         <div class="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <p class="m-0 text-xs text-muted">
+          <!-- Keyboard shortcuts are meaningless on touch devices: hidden there
+               via the .kbd-hints rule in style.css. -->
+          <p class="kbd-hints m-0 text-xs text-muted">
             One URL per line —
             <kbd class="rounded border border-border bg-panel2 px-1 py-0.5 font-mono text-[10px]"
               >Ctrl+Enter</kbd
@@ -178,6 +196,34 @@ onBeforeUnmount(() => {
           {{ f.label }}
           <span class="ml-1 font-mono tabular-nums opacity-60">{{ countFor(f.key) }}</span>
         </button>
+        <span v-if="completedCount" class="ml-auto flex items-center gap-1.5">
+          <button
+            v-if="!clearing"
+            type="button"
+            class="rounded-full border border-border bg-panel px-2.5 py-1 text-xs font-medium text-muted transition-colors hover:border-muted/60 hover:text-text sm:px-3 sm:py-1"
+            @click="clearing = true"
+          >
+            clear completed
+            <span class="ml-1 font-mono tabular-nums opacity-60">{{ completedCount }}</span>
+          </button>
+          <template v-else>
+            <span class="text-xs text-muted">Delete {{ completedCount }} file(s)?</span>
+            <button
+              type="button"
+              class="rounded-full border border-err/50 bg-err/10 px-2.5 py-1 text-xs font-semibold text-err transition-colors hover:bg-err/20 sm:px-3 sm:py-1"
+              @click="confirmClearCompleted"
+            >
+              Yes, clear
+            </button>
+            <button
+              type="button"
+              class="rounded-full border border-border bg-panel px-2.5 py-1 text-xs font-medium text-muted transition-colors hover:text-text sm:px-3 sm:py-1"
+              @click="clearing = false"
+            >
+              Keep
+            </button>
+          </template>
+        </span>
       </div>
 
       <div class="mt-3">

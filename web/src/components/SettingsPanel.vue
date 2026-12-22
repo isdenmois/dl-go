@@ -6,18 +6,26 @@ import { useDownloadsStore } from '../stores/downloads'
 const store = useDownloadsStore()
 const { config } = storeToRefs(store)
 
+// The backend stores milliseconds; people think in seconds, so the field
+// speaks seconds and converts on save.
 const maxRetries = ref(0)
-const retryBaseDelayMs = ref(0)
+const retryBaseSec = ref(0)
 
 // Sync from the store as soon as the real config arrives (the initial fetch
 // resolves after mount), but never clobber edits the user has already made.
 const dirty = ref(false)
+
+function syncFromConfig() {
+  maxRetries.value = config.value.max_retries
+  retryBaseSec.value = config.value.retry_base_delay_ms / 1000
+}
+
 watch(
   config,
   (c) => {
     if (!dirty.value) {
       maxRetries.value = c.max_retries
-      retryBaseDelayMs.value = c.retry_base_delay_ms
+      retryBaseSec.value = c.retry_base_delay_ms / 1000
     }
   },
   { immediate: true },
@@ -27,8 +35,15 @@ function markDirty() {
   dirty.value = true
 }
 
-function save() {
-  store.saveConfig(Number(maxRetries.value), Number(retryBaseDelayMs.value))
+async function save() {
+  if (await store.saveConfig(Number(maxRetries.value), Number(retryBaseSec.value) * 1000)) {
+    dirty.value = false
+  }
+}
+
+function discard() {
+  dirty.value = false
+  syncFromConfig()
 }
 </script>
 
@@ -44,7 +59,7 @@ function save() {
           id="maxRetries"
           type="number"
           min="0"
-          class="w-full rounded-lg border border-border bg-panel2 px-3 py-2 font-mono text-sm text-text focus:border-accent focus:outline-none"
+          class="w-full rounded-lg border border-border bg-panel2 px-3 py-2 font-mono text-base text-text focus:border-accent focus:outline-none sm:text-sm"
           @input="markDirty"
         >
         <p class="m-0 mt-1.5 text-[11px] leading-relaxed text-muted">
@@ -52,15 +67,16 @@ function save() {
         </p>
       </div>
       <div>
-        <label for="retryBaseDelayMs" class="mb-1 block text-xs font-medium text-muted">
-          Retry base delay (ms)
+        <label for="retryBaseSec" class="mb-1 block text-xs font-medium text-muted">
+          Retry base delay (s)
         </label>
         <input
-          v-model.number="retryBaseDelayMs"
-          id="retryBaseDelayMs"
+          v-model.number="retryBaseSec"
+          id="retryBaseSec"
           type="number"
           min="0"
-          class="w-full rounded-lg border border-border bg-panel2 px-3 py-2 font-mono text-sm text-text focus:border-accent focus:outline-none"
+          step="0.5"
+          class="w-full rounded-lg border border-border bg-panel2 px-3 py-2 font-mono text-base text-text focus:border-accent focus:outline-none sm:text-sm"
           @input="markDirty"
         >
         <p class="m-0 mt-1.5 text-[11px] leading-relaxed text-muted">
@@ -71,10 +87,20 @@ function save() {
     <div class="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border pt-4">
       <button
         type="button"
-        class="rounded-lg border border-accent bg-accent px-4 py-2 text-sm font-medium text-ink transition-colors hover:bg-accent2"
+        :disabled="!dirty"
+        class="rounded-lg border border-accent bg-accent px-4 py-2 text-sm font-medium text-ink transition-colors hover:bg-accent2 disabled:cursor-not-allowed disabled:opacity-40"
         @click="save"
       >
         Save config
+      </button>
+      <span v-if="dirty" class="text-xs text-warn">Unsaved changes</span>
+      <button
+        v-if="dirty"
+        type="button"
+        class="rounded-lg border border-border bg-panel px-3 py-2 text-sm font-medium text-muted transition-colors hover:text-text"
+        @click="discard"
+      >
+        Discard
       </button>
       <p class="m-0 min-w-0 flex-1 text-[11px] text-muted">
         Files are stored in

@@ -166,6 +166,33 @@ describe('downloads store', () => {
 
     // assert
     expect(store.toast).toContain('http://bad: empty URL')
+    // rejected URLs carry information the user must read: sticky until dismissed
+    expect(store.toastSticky).toBe(true)
+  })
+
+  it('removeCompleted deletes every completed task', async () => {
+    // arrange
+    const fn = installMockFetch((url, opts) => {
+      if (url.startsWith('/api/downloads/') && opts?.method === 'DELETE') return jsonRes({})
+      if (url === '/api/downloads')
+        return jsonRes([
+          task({ id: 'c1', status: 'completed' }),
+          task({ id: 'c2', status: 'completed' }),
+          task({ id: 'd1', status: 'downloading' }),
+        ])
+      if (url === '/api/config') return jsonRes(cfg())
+      return jsonRes({})
+    })
+    const store = useDownloadsStore()
+    await store.refresh()
+
+    // act
+    await store.removeCompleted()
+
+    // assert
+    const deletes = fn.mock.calls.filter(([, opts]) => opts?.method === 'DELETE')
+    expect(deletes.map(([url]) => url)).toEqual(['/api/downloads/c1', '/api/downloads/c2'])
+    expect(store.toast).toContain('Removed 2 completed downloads')
   })
 
   it('setSpeed issues PATCH /api/config with { speed_limit_mbps }', async () => {
