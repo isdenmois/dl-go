@@ -93,6 +93,35 @@ describe('downloads store', () => {
     expect(store.sortedTasks.map((t) => t.id)).toEqual(['d', 'p', 'pa', 'f', 'c'])
   })
 
+  it('sortedTasks keeps status groups, newest id first within a group', async () => {
+    // arrange
+    installMockFetch((url) => {
+      if (url === '/api/downloads')
+        return jsonRes([
+          task({ id: '01900000-0000-7000-8000-000000000001', status: 'completed' }),
+          task({ id: '01900000-0000-7000-8000-000000000003', status: 'completed' }),
+          task({ id: '01900000-0000-7000-8000-000000000002', status: 'completed' }),
+          task({ id: '01900000-0000-7000-8000-000000000009', status: 'downloading' }),
+          task({ id: '01900000-0000-7000-8000-000000000005', status: 'pending' }),
+        ])
+      if (url === '/api/config') return jsonRes(cfg())
+      return jsonRes({})
+    })
+    const store = useDownloadsStore()
+
+    // act
+    await store.refresh()
+
+    // assert
+    expect(store.sortedTasks.map((t) => t.id)).toEqual([
+      '01900000-0000-7000-8000-000000000009', // downloading
+      '01900000-0000-7000-8000-000000000005', // pending
+      '01900000-0000-7000-8000-000000000003', // completed, newest first
+      '01900000-0000-7000-8000-000000000002',
+      '01900000-0000-7000-8000-000000000001',
+    ])
+  })
+
   it('refresh() keeps previous state when fetch rejects', async () => {
     // arrange
     const keep = [task({ id: '1', status: 'downloading' })]

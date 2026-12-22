@@ -29,7 +29,12 @@ export const useDownloadsStore = defineStore('downloads', {
   }),
   getters: {
     sortedTasks: (s) =>
-      [...s.tasks].sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9)),
+      [...s.tasks].sort((a, b) => {
+        const group = (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9)
+        // Within a status group, newest first: UUIDv7 ids sort by creation
+        // time, so a plain descending string compare is newest-added first.
+        return group !== 0 ? group : a.id > b.id ? -1 : a.id < b.id ? 1 : 0
+      }),
     active: (s) => s.tasks.some((t) => ACTIVE.has(t.status)),
     pollInterval: (s) => (s.tasks.some((t) => ACTIVE.has(t.status)) ? 1000 : 15000),
   },
